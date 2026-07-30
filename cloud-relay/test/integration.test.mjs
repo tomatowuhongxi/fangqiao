@@ -1,0 +1,194 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { after, before, test } from "node:test";
+import { WebSocket } from "ws";
+
+const PORT = 8790;
+const HTTP_BASE = `http://127.0.0.1:${PORT}`;
+const WS_BASE = `ws://127.0.0.1:${PORT}`;
+let worker;
+let workerLog = "";
+
+function connect(url) {
+  return new Promise((resolve, reject) => {
+    const socket = new WebSocket(url);
+    socket.once("open", () => resolve(socket));
+    socket.once("error", reject);
+  });
+}
+
+function nextJson(socket) {
+  return new Promise((resolve, reject) => {
+    const onMessage = (raw, binary) => {
+      if (binary) return;
+      cleanup();
+      resolve(JSON.parse(raw.toString()));
+    };
+    const onError = (error) => {
+      cleanup();
+      reject(error);
+    };
+    const cleanup = () => {
+      socket.off("message", onMessage);
+      socket.off("error", onError);
+    };
+    socket.on("message", onMessage);
+    socket.once("error", onError);
+  });
+}
+
+async function waitForWorker() {
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    if (worker?.exitCode !== null) {
+      throw new Error(`wrangler 提前退出：\n${workerLog}`);
+    }
+    try {
+      const response = await fetch(`${HTTP_BASE}/health`);
+      if (response.ok) return;
+    } catch {
+      // Wrangler is still starting.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 160));
+  }
+  throw new Error(`等待本地 Cloudflare Worker 超时：\n${workerLog}`);
+}
+
+before(async () => {
+  worker = spawn(
+    "./node_modules/.bin/wrangler",
+    [
+      "dev",
+      "--config",
+      "cloud-relay/wrangler.jsonc",
+      "--local",
+      "--ip",
+      "127.0.0.1",
+      "--port",
+      String(PORT),
+    ],
+    {
+      cwd: process.cwd(),
+      env: {
+        ...process.env,
+        WRANGLER_SEND_METRICS: "false",
+        XDG_CONFIG_HOME: "/private/tmp/fangqiao-wrangler-config",
+        XDG_CACHE_HOME: "/private/tmp/fangqiao-wrangler-cache",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+  worker.stdout.on("data", (chunk) => {
+    workerLog += chunk.toString();
+  });
+  worker.stderr.on("data", (chunk) => {
+    workerLog += chunk.toString();
+  });
+  await waitForWorker();
+});
+
+after(() => {
+  if (worker && worker.exitCode === null) worker.kill("SIGTERM");
+});
+
+test("health endpoint identifies the public relay", async () => {
+  const response = await fetch(`${HTTP_BASE}/health`);
+  assert.equal(response.status, 200);
+  const health = await response.json();
+  assert.equal(health.ok, true);
+  assert.equal(health.transport, "wss");
+  assert.equal(health.encryption, "end-to-end");
+});
+
+test("creates, approves, pairs, and forwards an encrypted frame", async (context) => {
+  const sockets = [];
+  context.after(() => sockets.forEach((socket) => socket.close()));
+
+  const host = await connect(`${WS_BASE}/control`);
+  sockets.push(host);
+  host.send(
+    JSON.stringify({
+      type: "create_room",
+      nickname: "Lucky",
+      hostPublicKey: "host-key",
+      ttlMinutes: 60,
+    }),
+  );
+  const room = await nextJson(host);
+  assert.equal(room.type, "room_created");
+  assert.match(room.code, /^[A-Z2-9]{4}-[A-Z2-9]{4}$/);
+
+  const guest = await connect(`${WS_BASE}/control`);
+  sockets.push(guest);
+  const requestPromise = nextJson(host);
+  guest.send(
+    JSON.stringify({
+      type: "join_room",
+      code: room.code,
+      nickname: "Alex",
+      clientPublicKey: "guest-key",
+    }),
+  );
+  const pending = await nextJson(guest);
+  const request = await requestPromise;
+  assert.equal(pending.type, "join_pending");
+  assert.equal(request.type, "join_request");
+
+  const approvalPromise = nextJson(guest);
+  host.send(
+    JSON.stringify({
+      type: "join_decision",
+      requestId: request.requestId,
+      approved: true,
+    }),
+  );
+  const approval = await approvalPromise;
+  assert.equal(approval.type, "join_approved");
+  assert.equal(approval.hostPublicKey, "host-key");
+
+  const guestStream = await connect(`${WS_BASE}/stream`);
+  sockets.push(guestStream);
+  const streamRequestPromise = nextJson(host);
+  guestStream.send(
+    JSON.stringify({
+      type: "open_stream",
+      role: "guest",
+      code: room.code,
+      requestId: request.requestId,
+      connectionId: "connection-remote-1",
+    }),
+  );
+  const streamRequest = await streamRequestPromise;
+  assert.equal(streamRequest.type, "stream_requested");
+
+  const hostStream = await connect(`${WS_BASE}/stream`);
+  sockets.push(hostStream);
+  const guestReadyPromise = nextJson(guestStream);
+  const hostReadyPromise = nextJson(hostStream);
+  hostStream.send(
+    JSON.stringify({
+      type: "open_stream",
+      role: "host",
+      code: room.code,
+      requestId: request.requestId,
+      connectionId: "connection-remote-1",
+    }),
+  );
+  const [guestReady, hostReady] = await Promise.all([
+    guestReadyPromise,
+    hostReadyPromise,
+  ]);
+  assert.equal(guestReady.type, "stream_ready");
+  assert.equal(hostReady.type, "stream_ready");
+
+  const encryptedFrame = Buffer.from([12, 44, 91, 7, 208, 39]);
+  const received = new Promise((resolve) =>
+    hostStream.once("message", (payload, binary) =>
+      resolve({ payload, binary }),
+    ),
+  );
+  guestStream.send(encryptedFrame);
+  const forwarded = await received;
+  assert.equal(forwarded.binary, true);
+  assert.deepEqual(Buffer.from(forwarded.payload), encryptedFrame);
+});

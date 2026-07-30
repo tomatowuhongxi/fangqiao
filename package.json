@@ -1,0 +1,40 @@
+{
+  "name": "fangqiao",
+  "version": "0.3.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "preview": "vite preview",
+    "tauri": "tauri",
+    "relay": "node relay/server.mjs",
+    "relay:test": "node --test relay/server.test.mjs",
+    "relay:cloud:dev": "wrangler dev --config cloud-relay/wrangler.jsonc",
+    "relay:cloud:test": "node --test cloud-relay/test/integration.test.mjs",
+    "relay:cloud:deploy": "wrangler deploy --config cloud-relay/wrangler.jsonc",
+    "version:check": "node scripts/verify-versions.mjs",
+    "update:macos-package": "zsh scripts/package-macos-update.sh",
+    "update:prepare": "node scripts/prepare-update.mjs",
+    "update:deploy": "npm exec --cache work/npm-cache --yes -- vercel --prod --yes --scope bryantwus-projects --cwd release-server",
+    "test": "npm run relay:test && npm run relay:cloud:test && npm run build"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.8.0",
+    "@tauri-apps/plugin-process": "^2.3.1",
+    "@tauri-apps/plugin-updater": "^2.10.1",
+    "lucide-react": "^0.468.0",
+    "react": "^19.1.1",
+    "react-dom": "^19.1.1",
+    "ws": "^8.18.3"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.8.4",
+    "@types/react": "^19.1.10",
+    "@types/react-dom": "^19.1.7",
+    "@vitejs/plugin-react": "^5.0.4",
+    "typescript": "~5.9.3",
+    "vite": "^7.1.7",
+    "wrangler": "^4.115.0"
+  }
+}

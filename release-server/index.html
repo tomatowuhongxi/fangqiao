@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>方桥更新服务</title>
+    <style>
+      :root {
+        color: #eef8f4;
+        background: #0f171b;
+        font-family:
+          Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont,
+          "PingFang SC", sans-serif;
+      }
+
+      body {
+        display: grid;
+        min-height: 100vh;
+        margin: 0;
+        place-items: center;
+      }
+
+      main {
+        width: min(560px, calc(100vw - 48px));
+        padding: 36px;
+        border: 1px solid #2c4941;
+        border-radius: 18px;
+        background: #172328;
+        box-shadow: 0 24px 80px rgb(0 0 0 / 25%);
+      }
+
+      h1 {
+        margin: 0;
+        font-size: 28px;
+      }
+
+      p {
+        margin: 14px 0 0;
+        color: #acc2ba;
+        line-height: 1.7;
+      }
+
+      code {
+        color: #57ddb0;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>方桥安全更新服务</h1>
+      <p>
+        此站点只提供方桥桌面端的签名更新清单与安装包。应用会读取
+        <code>/latest.json</code>，并在安装前验证更新签名。
+      </p>
+    </main>
+  </body>
+</html>

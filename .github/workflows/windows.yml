@@ -1,0 +1,166 @@
+name: 构建 Windows x64
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    name: Windows 10/11 x64 · NSIS
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v4
+
+      - name: 安装 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+
+      - name: 缓存 Rust 构建
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 检查版本号
+        id: version
+        shell: pwsh
+        run: |
+          npm run version:check
+          $version = (Get-Content package.json | ConvertFrom-Json).version
+          "value=$version" >> $env:GITHUB_OUTPUT
+
+      - name: 运行前端与中继测试
+        run: npm test
+
+      - name: 运行 Rust 测试
+        working-directory: src-tauri
+        run: cargo test --locked
+
+      - name: 检查更新签名密钥
+        id: signing
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          $hasKey = -not [string]::IsNullOrWhiteSpace(
+            $env:TAURI_SIGNING_PRIVATE_KEY
+          )
+          $isRelease = "${{ github.ref_type }}" -eq "tag"
+          if ($isRelease -and -not $hasKey) {
+            throw "发布标签必须配置 TAURI_SIGNING_PRIVATE_KEY 仓库密钥。"
+          }
+          "enabled=$($hasKey.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+
+      - name: 构建签名安装包和更新包
+        if: steps.signing.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npm run tauri -- build --bundles nsis
+
+      - name: 构建未签名测试安装包
+        if: steps.signing.outputs.enabled != 'true'
+        shell: pwsh
+        run: >
+          npm run tauri -- build --bundles nsis
+          --config src-tauri/tauri.windows-unsigned.conf.json
+
+      - name: 整理 Windows 产物
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+          SIGNED: ${{ steps.signing.outputs.enabled }}
+        run: |
+          $bundle = "src-tauri/target/release/bundle/nsis"
+          $output = "out/windows"
+          New-Item -ItemType Directory -Force $output | Out-Null
+
+          $installer = Get-ChildItem $bundle -File -Filter "*-setup.exe" |
+            Select-Object -First 1
+          if (-not $installer) {
+            throw "没有找到 NSIS setup.exe。"
+          }
+
+          $installerTarget = Join-Path $output (
+            "Fangqiao_{0}_windows_x64-setup.exe" -f $env:VERSION
+          )
+          Copy-Item $installer.FullName $installerTarget
+
+          if ($env:SIGNED -eq "true") {
+            $update = Get-ChildItem $bundle -File -Filter "*.nsis.zip" |
+              Select-Object -First 1
+            if (-not $update) {
+              throw "签名构建没有生成 .nsis.zip 更新包。"
+            }
+            $signature = Get-Item "$($update.FullName).sig" -ErrorAction Stop
+            Copy-Item $update.FullName (
+              Join-Path $output (
+                "Fangqiao_{0}_windows_x64.nsis.zip" -f $env:VERSION
+              )
+            )
+            Copy-Item $signature.FullName (
+              Join-Path $output (
+                "Fangqiao_{0}_windows_x64.nsis.zip.sig" -f $env:VERSION
+              )
+            )
+          }
+
+          Get-ChildItem $output -File | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($_.Name)"
+          } | Set-Content (
+            Join-Path $output (
+              "Fangqiao_{0}_windows_x64-SHA256.txt" -f $env:VERSION
+            )
+          )
+
+          Get-ChildItem $output -File | Format-Table Name, Length
+
+      - name: 上传工作流产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: Fangqiao-Windows-x64-v${{ steps.version.outputs.value }}
+          path: out/windows/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 发布 GitHub Release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $title = "方桥 $tag"
+          $notes = @"
+          方桥 Windows 10/11 x64 安装包。
+
+          下载 ``Fangqiao_${{ steps.version.outputs.value }}_windows_x64-setup.exe`` 即可安装。
+          当前安装包尚未使用商业代码签名证书，Windows SmartScreen 可能显示“未知发布者”。
+          "@
+          gh release create $tag out/windows/* `
+            --title $title `
+            --notes $notes `
+            --verify-tag

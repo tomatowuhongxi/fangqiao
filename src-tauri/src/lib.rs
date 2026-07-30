@@ -1,0 +1,2215 @@
+mod relay;
+
+use aes_gcm::{
+    aead::{Aead, KeyInit},
+    Aes256Gcm, Nonce,
+};
+use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
+use flate2::read::GzDecoder;
+use futures_util::{SinkExt, StreamExt};
+use hkdf::Hkdf;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use socket2::{Domain, Protocol, Socket, Type};
+use std::{
+    collections::HashMap,
+    env, fs,
+    io::{BufRead, BufReader as StdBufReader, Cursor, Read, Seek, SeekFrom},
+    net::{Ipv4Addr, SocketAddrV4},
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+    process::{Child, Command},
+    sync::{mpsc, watch, Mutex},
+};
+use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
+use uuid::Uuid;
+use x25519_dalek::{PublicKey, StaticSecret};
+
+type RelaySocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+type SharedKeys = Arc<Mutex<HashMap<String, [u8; 32]>>>;
+
+#[derive(Default)]
+struct AppState {
+    session: Mutex<Option<SessionHandle>>,
+    quick_tunnel: Mutex<Option<QuickTunnelHandle>>,
+}
+
+struct SessionHandle {
+    command_tx: mpsc::UnboundedSender<ControlCommand>,
+    cancel_tx: watch::Sender<bool>,
+}
+
+struct QuickTunnelHandle {
+    child: Child,
+    relay_url: String,
+}
+
+enum ControlCommand {
+    Decide { request_id: String, approved: bool },
+    Leave,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalWorld {
+    motd: String,
+    host: String,
+    port: u16,
+    endpoint: String,
+    source: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DiscoveryResult {
+    worlds: Vec<LocalWorld>,
+    status: String,
+    message: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateRoomInput {
+    nickname: String,
+    target_port: u16,
+    ttl_minutes: u32,
+    relay_url: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RoomCreated {
+    code: String,
+    share_code: String,
+    share_relay_url: String,
+    relay_scope: String,
+    expires_at: u64,
+    target_port: u16,
+    relay_url: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JoinRoomInput {
+    nickname: String,
+    code: String,
+    relay_url: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RoomJoined {
+    code: String,
+    request_id: String,
+    host_nickname: String,
+    local_port: u16,
+    expires_at: u64,
+    relay_url: String,
+    used_invite_relay: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RelayStatus {
+    online: bool,
+    embedded: bool,
+    message: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InstallCloudflaredInput {
+    accepted_terms: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CloudflaredStatus {
+    installed: bool,
+    version: Option<String>,
+    path: Option<String>,
+    tunnel_active: bool,
+    relay_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct QuickTunnelStarted {
+    relay_url: String,
+    hostname: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubRelease {
+    tag_name: String,
+    assets: Vec<GithubAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubAsset {
+    name: String,
+    browser_download_url: String,
+    digest: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct MinecraftDiagnosis {
+    status: String,
+    code: String,
+    title: String,
+    summary: String,
+    action: String,
+    instance_name: String,
+    environment: Option<String>,
+    evidence: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct MinecraftLogSnapshot {
+    path: PathBuf,
+    offset: u64,
+}
+
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct SessionEvent {
+    kind: String,
+    request_id: Option<String>,
+    nickname: Option<String>,
+    message: Option<String>,
+    connection_id: Option<String>,
+}
+
+fn emit_session_event(app: &AppHandle, event: SessionEvent) {
+    let _ = app.emit("session-event", event);
+}
+
+fn emit_minecraft_diagnosis(app: &AppHandle, diagnosis: MinecraftDiagnosis) {
+    let _ = app.emit("minecraft-diagnosis", diagnosis);
+}
+
+fn relay_endpoint(base: &str, path: &str) -> Result<String, String> {
+    let normalized = base.trim().trim_end_matches('/');
+    if !(normalized.starts_with("ws://") || normalized.starts_with("wss://")) {
+        return Err("中继地址必须以 ws:// 或 wss:// 开头。".to_string());
+    }
+    Ok(format!("{normalized}{path}"))
+}
+
+fn is_loopback_relay(relay_url: &str) -> bool {
+    let normalized = relay_url.trim().trim_end_matches('/').to_lowercase();
+    normalized.starts_with("ws://127.0.0.1:")
+        || normalized.starts_with("ws://localhost:")
+        || normalized.starts_with("ws://[::1]:")
+}
+
+fn cloudflared_asset_name(os: &str, arch: &str) -> Result<&'static str, String> {
+    match (os, arch) {
+        ("macos", "aarch64") => Ok("cloudflared-darwin-arm64.tgz"),
+        ("macos", "x86_64") => Ok("cloudflared-darwin-amd64.tgz"),
+        ("linux", "aarch64") => Ok("cloudflared-linux-arm64"),
+        ("linux", "x86_64") => Ok("cloudflared-linux-amd64"),
+        ("windows", "x86_64") => Ok("cloudflared-windows-amd64.exe"),
+        _ => Err(format!(
+            "cloudflared 暂不支持当前组合：{os}/{arch}。你仍可切换为“自定义中继”。"
+        )),
+    }
+}
+
+fn cloudflared_binary_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let binary_name = if cfg!(windows) {
+        "cloudflared.exe"
+    } else {
+        "cloudflared"
+    };
+    app.path()
+        .app_data_dir()
+        .map(|directory| directory.join("bin").join(binary_name))
+        .map_err(|error| format!("无法确定方桥数据目录：{error}"))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn extract_quick_tunnel_url(line: &str) -> Option<String> {
+    line.split_whitespace().find_map(|token| {
+        let candidate = token.trim_matches(|character: char| {
+            matches!(
+                character,
+                '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';'
+            )
+        });
+        let candidate = candidate.trim_end_matches(['.', ':']);
+        if candidate.starts_with("https://") && candidate.ends_with(".trycloudflare.com") {
+            Some(candidate.replacen("https://", "wss://", 1))
+        } else {
+            None
+        }
+    })
+}
+
+fn quick_tunnel_edge_connected(line: &str) -> bool {
+    let normalized = line.to_ascii_lowercase();
+    normalized.contains("registered tunnel connection")
+        || normalized.contains("connection registered")
+}
+
+fn remember_cloudflared_log(recent_log: &mut Vec<String>, line: String) {
+    if line.trim().is_empty() {
+        return;
+    }
+    recent_log.push(line);
+    if recent_log.len() > 6 {
+        recent_log.remove(0);
+    }
+}
+
+async fn installed_cloudflared_version(path: &Path) -> Option<String> {
+    if !path.is_file() {
+        return None;
+    }
+    let output = tokio::time::timeout(
+        Duration::from_secs(5),
+        Command::new(path).arg("--version").output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!version.is_empty()).then_some(version)
+}
+
+async fn cloudflared_status_value(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+) -> Result<CloudflaredStatus, String> {
+    let path = cloudflared_binary_path(app)?;
+    let version = installed_cloudflared_version(&path).await;
+    let mut tunnel = state.quick_tunnel.lock().await;
+    if let Some(handle) = tunnel.as_mut() {
+        if handle.child.try_wait().ok().flatten().is_some() {
+            *tunnel = None;
+        }
+    }
+    let relay_url = tunnel.as_ref().map(|handle| handle.relay_url.clone());
+    Ok(CloudflaredStatus {
+        installed: version.is_some(),
+        version,
+        path: path.to_str().map(str::to_string),
+        tunnel_active: relay_url.is_some(),
+        relay_url,
+    })
+}
+
+#[tauri::command]
+async fn cloudflared_status(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<CloudflaredStatus, String> {
+    cloudflared_status_value(&app, &state).await
+}
+
+fn unpack_cloudflared_asset(
+    asset_name: &str,
+    bytes: &[u8],
+    destination: &Path,
+) -> Result<(), String> {
+    if asset_name.ends_with(".tgz") {
+        let decoder = GzDecoder::new(Cursor::new(bytes));
+        let mut archive = tar::Archive::new(decoder);
+        let mut found = false;
+        for entry in archive
+            .entries()
+            .map_err(|error| format!("无法读取 cloudflared 压缩包：{error}"))?
+        {
+            let mut entry = entry.map_err(|error| format!("无法读取 cloudflared 文件：{error}"))?;
+            let is_binary = entry
+                .path()
+                .ok()
+                .and_then(|path| path.file_name().map(|name| name == "cloudflared"))
+                .unwrap_or(false);
+            if is_binary {
+                let mut output = fs::File::create(destination)
+                    .map_err(|error| format!("无法创建 cloudflared 临时文件：{error}"))?;
+                std::io::copy(&mut entry, &mut output)
+                    .map_err(|error| format!("无法解压 cloudflared：{error}"))?;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Err("官方压缩包中没有找到 cloudflared 可执行文件。".to_string());
+        }
+    } else {
+        fs::write(destination, bytes)
+            .map_err(|error| format!("无法保存 cloudflared 临时文件：{error}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn install_cloudflared(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: InstallCloudflaredInput,
+) -> Result<CloudflaredStatus, String> {
+    if !input.accepted_terms {
+        return Err("请先由你本人阅读并勾选同意 Cloudflare 许可、服务条款和隐私政策。".to_string());
+    }
+
+    let destination = cloudflared_binary_path(&app)?;
+    if installed_cloudflared_version(&destination).await.is_some() {
+        return cloudflared_status_value(&app, &state).await;
+    }
+
+    let asset_name = cloudflared_asset_name(std::env::consts::OS, std::env::consts::ARCH)?;
+    let client = reqwest::Client::builder()
+        .user_agent("Fangqiao/0.3.0")
+        .build()
+        .map_err(|error| format!("无法初始化下载器：{error}"))?;
+    let release = client
+        .get("https://api.github.com/repos/cloudflare/cloudflared/releases/latest")
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|error| format!("无法查询 cloudflared 最新版本：{error}"))?
+        .error_for_status()
+        .map_err(|error| format!("cloudflared 版本服务返回错误：{error}"))?
+        .json::<GithubRelease>()
+        .await
+        .map_err(|error| format!("无法解析 cloudflared 发布信息：{error}"))?;
+    let asset = release
+        .assets
+        .iter()
+        .find(|asset| asset.name == asset_name)
+        .ok_or_else(|| {
+            format!(
+                "Cloudflare {} 没有提供适用于当前系统的安装文件 {asset_name}。",
+                release.tag_name
+            )
+        })?;
+    let expected_digest = asset
+        .digest
+        .as_deref()
+        .and_then(|value| value.strip_prefix("sha256:"))
+        .ok_or_else(|| "Cloudflare 发布信息缺少 SHA-256，已为安全起见停止安装。".to_string())?;
+    let bytes = client
+        .get(&asset.browser_download_url)
+        .send()
+        .await
+        .map_err(|error| format!("下载 cloudflared 失败：{error}"))?
+        .error_for_status()
+        .map_err(|error| format!("cloudflared 下载地址返回错误：{error}"))?
+        .bytes()
+        .await
+        .map_err(|error| format!("读取 cloudflared 下载内容失败：{error}"))?;
+    let actual_digest = sha256_hex(&bytes);
+    if !actual_digest.eq_ignore_ascii_case(expected_digest) {
+        return Err("cloudflared 的 SHA-256 校验失败，文件未安装。".to_string());
+    }
+
+    let parent = destination
+        .parent()
+        .ok_or_else(|| "无法确定 cloudflared 安装目录。".to_string())?;
+    fs::create_dir_all(parent).map_err(|error| format!("无法创建方桥组件目录：{error}"))?;
+    let temporary = destination.with_extension("download");
+    if temporary.exists() {
+        fs::remove_file(&temporary)
+            .map_err(|error| format!("无法清理上次未完成的下载：{error}"))?;
+    }
+    unpack_cloudflared_asset(asset_name, &bytes, &temporary)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o755))
+            .map_err(|error| format!("无法设置 cloudflared 执行权限：{error}"))?;
+    }
+
+    if destination.exists() {
+        fs::remove_file(&destination)
+            .map_err(|error| format!("无法替换旧版 cloudflared：{error}"))?;
+    }
+    fs::rename(&temporary, &destination)
+        .map_err(|error| format!("无法完成 cloudflared 安装：{error}"))?;
+
+    if installed_cloudflared_version(&destination).await.is_none() {
+        let _ = fs::remove_file(&destination);
+        return Err("cloudflared 安装后无法运行，已移除无效文件。".to_string());
+    }
+    cloudflared_status_value(&app, &state).await
+}
+
+#[tauri::command]
+async fn start_quick_tunnel(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<QuickTunnelStarted, String> {
+    {
+        let mut tunnel = state.quick_tunnel.lock().await;
+        if let Some(handle) = tunnel.as_mut() {
+            if handle.child.try_wait().ok().flatten().is_none() {
+                let relay_url = handle.relay_url.clone();
+                let hostname = relay_url
+                    .trim_start_matches("wss://")
+                    .trim_end_matches('/')
+                    .to_string();
+                return Ok(QuickTunnelStarted {
+                    relay_url,
+                    hostname,
+                });
+            }
+        }
+        *tunnel = None;
+    }
+
+    let binary = cloudflared_binary_path(&app)?;
+    if installed_cloudflared_version(&binary).await.is_none() {
+        return Err("尚未安装 cloudflared，请先完成一次应用内安装。".to_string());
+    }
+    let mut command = Command::new(&binary);
+    command
+        .args([
+            "tunnel",
+            "--no-autoupdate",
+            "--url",
+            "http://127.0.0.1:8787",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("无法启动免费隧道：{error}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "无法读取 cloudflared 输出。".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "无法读取 cloudflared 日志。".to_string())?;
+    let mut stdout_lines = BufReader::new(stdout).lines();
+    let mut stderr_lines = BufReader::new(stderr).lines();
+    let deadline = tokio::time::sleep(Duration::from_secs(45));
+    tokio::pin!(deadline);
+    let mut recent_log = Vec::new();
+    let mut relay_url = None;
+    let mut edge_connected = false;
+    let mut stdout_open = true;
+    let mut stderr_open = true;
+
+    let relay_url = loop {
+        tokio::select! {
+            _ = &mut deadline => {
+                let _ = child.kill().await;
+                let detail = recent_log.last().cloned().unwrap_or_else(|| {
+                    if relay_url.is_some() {
+                        "已取得临时地址，但尚未连接到 Cloudflare 边缘节点".to_string()
+                    } else {
+                        "未收到临时地址".to_string()
+                    }
+                });
+                return Err(format!("等待 Cloudflare 免费隧道就绪超时：{detail}"));
+            }
+            line = stdout_lines.next_line(), if stdout_open => {
+                match line {
+                    Ok(Some(line)) => {
+                        if let Some(url) = extract_quick_tunnel_url(&line) {
+                            relay_url = Some(url);
+                        }
+                        edge_connected |= quick_tunnel_edge_connected(&line);
+                        remember_cloudflared_log(&mut recent_log, line);
+                    }
+                    Ok(None) => stdout_open = false,
+                    Err(error) => {
+                        stdout_open = false;
+                        remember_cloudflared_log(&mut recent_log, format!("读取输出失败：{error}"));
+                    }
+                }
+            }
+            line = stderr_lines.next_line(), if stderr_open => {
+                match line {
+                    Ok(Some(line)) => {
+                        if let Some(url) = extract_quick_tunnel_url(&line) {
+                            relay_url = Some(url);
+                        }
+                        edge_connected |= quick_tunnel_edge_connected(&line);
+                        remember_cloudflared_log(&mut recent_log, line);
+                    }
+                    Ok(None) => stderr_open = false,
+                    Err(error) => {
+                        stderr_open = false;
+                        remember_cloudflared_log(&mut recent_log, format!("读取日志失败：{error}"));
+                    }
+                }
+            }
+        }
+        if edge_connected {
+            if let Some(url) = relay_url.take() {
+                break url;
+            }
+        }
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|error| format!("无法检查 cloudflared 状态：{error}"))?
+        {
+            let detail = recent_log
+                .last()
+                .cloned()
+                .unwrap_or_else(|| status.to_string());
+            return Err(format!("免费隧道意外退出：{detail}"));
+        }
+    };
+
+    tokio::spawn(async move { while let Ok(Some(_)) = stdout_lines.next_line().await {} });
+    tokio::spawn(async move { while let Ok(Some(_)) = stderr_lines.next_line().await {} });
+
+    let hostname = relay_url
+        .trim_start_matches("wss://")
+        .trim_end_matches('/')
+        .to_string();
+    *state.quick_tunnel.lock().await = Some(QuickTunnelHandle {
+        child,
+        relay_url: relay_url.clone(),
+    });
+    Ok(QuickTunnelStarted {
+        relay_url,
+        hostname,
+    })
+}
+
+async fn stop_quick_tunnel_inner(state: &State<'_, AppState>) {
+    if let Some(mut tunnel) = state.quick_tunnel.lock().await.take() {
+        let _ = tunnel.child.kill().await;
+        let _ = tunnel.child.wait().await;
+    }
+}
+
+#[tauri::command]
+async fn stop_quick_tunnel(state: State<'_, AppState>) -> Result<(), String> {
+    stop_quick_tunnel_inner(&state).await;
+    Ok(())
+}
+
+fn relay_port(relay_url: &str) -> u16 {
+    relay_url
+        .trim()
+        .trim_end_matches('/')
+        .rsplit_once(':')
+        .and_then(|(_, port)| port.parse::<u16>().ok())
+        .unwrap_or(8787)
+}
+
+fn preferred_lan_ipv4() -> Option<Ipv4Addr> {
+    let mut candidates: Vec<(i32, Ipv4Addr)> = if_addrs::get_if_addrs()
+        .ok()?
+        .into_iter()
+        .filter_map(|interface| {
+            let std::net::IpAddr::V4(ip) = interface.ip() else {
+                return None;
+            };
+            if interface.is_loopback()
+                || interface.is_link_local()
+                || !interface.is_oper_up()
+                || ip.is_unspecified()
+            {
+                return None;
+            }
+
+            let name = interface.name.to_lowercase();
+            let virtual_interface = [
+                "utun", "tun", "tap", "awdl", "llw", "docker", "veth", "bridge", "vmnet",
+            ]
+            .iter()
+            .any(|prefix| name.starts_with(prefix) || name.contains(prefix));
+            let primary_interface = ["en0", "en1", "ethernet", "wi-fi", "wifi", "wlan", "eth"]
+                .iter()
+                .any(|marker| name == *marker || name.starts_with(marker));
+            let score = if virtual_interface { -100 } else { 0 }
+                + if primary_interface { 100 } else { 0 }
+                + if ip.is_private() { 50 } else { 0 };
+            Some((score, ip))
+        })
+        .collect();
+    candidates.sort_by(|left, right| right.0.cmp(&left.0));
+    candidates.first().map(|(_, ip)| *ip)
+}
+
+fn share_target(relay_url: &str, lan_ip: Option<Ipv4Addr>) -> (String, String) {
+    let normalized = relay_url.trim().trim_end_matches('/').to_string();
+    if is_loopback_relay(&normalized) {
+        if let Some(ip) = lan_ip {
+            return (
+                format!("ws://{ip}:{}", relay_port(&normalized)),
+                "lan".into(),
+            );
+        }
+        return (normalized, "local".into());
+    }
+    (normalized, "public".into())
+}
+
+fn format_share_code(code: &str, share_relay_url: &str) -> String {
+    let compact_relay = share_relay_url
+        .strip_prefix("ws://")
+        .unwrap_or(share_relay_url);
+    format!("{code}@{compact_relay}")
+}
+
+fn parse_join_target(
+    raw_code: &str,
+    fallback_relay_url: &str,
+) -> Result<(String, String, bool), String> {
+    let trimmed = raw_code.trim();
+    let (code, relay_url, used_invite_relay) =
+        if let Some((code, encoded_relay)) = trimmed.split_once('@') {
+            let encoded_relay = encoded_relay.trim();
+            if encoded_relay.is_empty() {
+                return Err("跨设备连接码缺少中继地址。".to_string());
+            }
+            let relay_url =
+                if encoded_relay.starts_with("ws://") || encoded_relay.starts_with("wss://") {
+                    encoded_relay.to_string()
+                } else {
+                    format!("ws://{encoded_relay}")
+                };
+            (code, relay_url, true)
+        } else {
+            (trimmed, fallback_relay_url.trim().to_string(), false)
+        };
+
+    let code = code.trim().to_uppercase();
+    if code.len() < 5 {
+        return Err("请输入有效的跨设备连接码。".to_string());
+    }
+    relay_endpoint(&relay_url, "/control")?;
+    Ok((
+        code,
+        relay_url.trim_end_matches('/').to_string(),
+        used_invite_relay,
+    ))
+}
+
+fn push_log_if_present(candidates: &mut Vec<PathBuf>, path: PathBuf) {
+    if path.is_file() {
+        candidates.push(path);
+    }
+}
+
+fn push_instance_logs(candidates: &mut Vec<PathBuf>, root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let instance = entry.path();
+        if !instance.is_dir() {
+            continue;
+        }
+        push_log_if_present(candidates, instance.join("logs/latest.log"));
+        push_log_if_present(candidates, instance.join(".minecraft/logs/latest.log"));
+        push_log_if_present(candidates, instance.join("minecraft/logs/latest.log"));
+    }
+}
+
+fn minecraft_log_candidates() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let mut minecraft_roots = Vec::new();
+    let mut instance_roots = Vec::new();
+
+    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+        minecraft_roots.push(home.join(".minecraft"));
+        minecraft_roots.push(home.join("Library/Application Support/minecraft"));
+        instance_roots.push(home.join("Library/Application Support/PrismLauncher/instances"));
+        instance_roots.push(home.join("Library/Application Support/ModrinthApp/profiles"));
+        instance_roots.push(home.join(".local/share/PrismLauncher/instances"));
+        instance_roots.push(home.join("curseforge/minecraft/Instances"));
+    }
+    if let Some(app_data) = env::var_os("APPDATA").map(PathBuf::from) {
+        minecraft_roots.push(app_data.join(".minecraft"));
+        instance_roots.push(app_data.join("PrismLauncher/instances"));
+    }
+    if let Some(profile) = env::var_os("USERPROFILE").map(PathBuf::from) {
+        instance_roots.push(profile.join("curseforge/minecraft/Instances"));
+    }
+
+    for root in minecraft_roots {
+        push_log_if_present(&mut candidates, root.join("logs/latest.log"));
+        push_instance_logs(&mut candidates, &root.join("versions"));
+    }
+    for root in instance_roots {
+        push_instance_logs(&mut candidates, &root);
+    }
+    candidates
+}
+
+fn modified_millis(metadata: &fs::Metadata) -> u64 {
+    metadata
+        .modified()
+        .unwrap_or(SystemTime::UNIX_EPOCH)
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn newest_minecraft_log() -> Option<PathBuf> {
+    minecraft_log_candidates().into_iter().max_by_key(|path| {
+        fs::metadata(path)
+            .map(|metadata| modified_millis(&metadata))
+            .unwrap_or_default()
+    })
+}
+
+fn minecraft_instance_name(path: &Path) -> String {
+    path.parent()
+        .and_then(Path::parent)
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .unwrap_or("Minecraft")
+        .to_string()
+}
+
+fn read_log_tail(path: &Path, start_offset: Option<u64>) -> Result<String, String> {
+    const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024;
+    let mut file =
+        fs::File::open(path).map_err(|error| format!("无法读取 Minecraft 日志：{error}"))?;
+    let length = file
+        .metadata()
+        .map_err(|error| format!("无法读取 Minecraft 日志信息：{error}"))?
+        .len();
+    let offset = start_offset
+        .map(|value| value.min(length))
+        .unwrap_or_else(|| length.saturating_sub(MAX_LOG_BYTES));
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|error| format!("无法定位 Minecraft 日志：{error}"))?;
+    let mut bytes = Vec::with_capacity((length - offset).min(MAX_LOG_BYTES) as usize);
+    file.take(MAX_LOG_BYTES)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("无法读取 Minecraft 日志内容：{error}"))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn forge_environment(log: &str) -> Option<String> {
+    for marker in ["fmlloader-", "forge-"] {
+        let mut remaining = log;
+        while let Some(start) = remaining.find(marker) {
+            let value = &remaining[start + marker.len()..];
+            let end = value.find("-universal.jar").or_else(|| value.find(".jar"));
+            if let Some(end) = end {
+                let version = &value[..end];
+                if let Some((minecraft, forge)) = version.rsplit_once('-') {
+                    if minecraft
+                        .chars()
+                        .all(|character| character.is_ascii_digit() || character == '.')
+                        && forge
+                            .chars()
+                            .all(|character| character.is_ascii_digit() || character == '.')
+                    {
+                        return Some(format!("Minecraft {minecraft} · Forge {forge}"));
+                    }
+                }
+            }
+            remaining = &value[1.min(value.len())..];
+        }
+    }
+    None
+}
+
+fn diagnosis_for_log(log: &str, instance_name: String) -> Option<MinecraftDiagnosis> {
+    let environment = forge_environment(log);
+    if log.contains("Received empty payload on channel fml:handshake")
+        || log.contains("从客户端收到未知的自定义数据")
+        || log.contains("Unexpected custom data from client")
+    {
+        let environment_hint = environment
+            .as_deref()
+            .map(|value| format!("房主当前环境是 {value}。"))
+            .unwrap_or_default();
+        return Some(MinecraftDiagnosis {
+            status: "error".into(),
+            code: "forge-empty-handshake".into(),
+            title: "另一端的 Forge 环境不匹配".into(),
+            summary: format!(
+                "方桥网络和加密隧道已经接通，但朋友没有正确回答房主的 fml:handshake。{environment_hint}"
+            ),
+            action: "让朋友直接导入房主的完整启动器实例，并确认 Minecraft、Forge、mods、config、defaultconfigs、kubejs/scripts 完全一致；不要只零散补单个模组或依赖。".into(),
+            instance_name,
+            environment,
+            evidence: Some("Received empty payload on channel fml:handshake".into()),
+        });
+    }
+
+    let lowered = log.to_lowercase();
+    if lowered.contains("mismatched mod channel")
+        || lowered.contains("channel list is not compatible")
+        || lowered.contains("incompatible fml modded server")
+        || lowered.contains("failed to synchronize registry data")
+        || lowered.contains("incomplete set of tags")
+    {
+        return Some(MinecraftDiagnosis {
+            status: "error".into(),
+            code: "modpack-mismatch".into(),
+            title: "两端模组环境不一致".into(),
+            summary: "Minecraft 已连接到房主，但 Forge 检测到模组、网络通道或注册表不兼容。".into(),
+            action: "从房主复制同一个整合包实例，至少同步 mods、config、defaultconfigs，并删除朋友端重复或不同版本的 jar。".into(),
+            instance_name,
+            environment,
+            evidence: Some("Forge mod/channel registry mismatch".into()),
+        });
+    }
+
+    if lowered.contains("outdated client")
+        || lowered.contains("outdated server")
+        || lowered.contains("incompatible version")
+    {
+        return Some(MinecraftDiagnosis {
+            status: "error".into(),
+            code: "minecraft-version-mismatch".into(),
+            title: "Minecraft 版本不一致".into(),
+            summary: "连接已经到达 Minecraft，但客户端和房主使用了不同的游戏协议版本。".into(),
+            action: "让双方在启动器中选择完全相同的 Minecraft 版本和加载器版本后重新启动游戏。"
+                .into(),
+            instance_name,
+            environment,
+            evidence: Some("Minecraft protocol version mismatch".into()),
+        });
+    }
+
+    if lowered.contains("connection refused") || log.contains("连接被拒绝") {
+        return Some(MinecraftDiagnosis {
+            status: "error".into(),
+            code: "local-port-refused".into(),
+            title: "本地世界端口不可用".into(),
+            summary: "方桥无法连接房主 Minecraft 的局域网端口；通常是世界已关闭或端口已经变化。"
+                .into(),
+            action: "房主重新点击“对局域网开放”，把聊天栏显示的新端口填入方桥，再重新创建房间。"
+                .into(),
+            instance_name,
+            environment,
+            evidence: Some("Connection refused".into()),
+        });
+    }
+
+    if lowered.contains("timed out") || log.contains("连接超时") {
+        return Some(MinecraftDiagnosis {
+            status: "warning".into(),
+            code: "minecraft-timeout".into(),
+            title: "Minecraft 握手超时".into(),
+            summary: "数据通道已经建立，但 Minecraft 没有在规定时间内完成登录。".into(),
+            action: "保持双方游戏和方桥运行，关闭代理软件的局域网拦截，并检查房主系统负载后重试。"
+                .into(),
+            instance_name,
+            environment,
+            evidence: Some("Connection timed out".into()),
+        });
+    }
+    None
+}
+
+fn minecraft_log_snapshot() -> Option<MinecraftLogSnapshot> {
+    let path = newest_minecraft_log()?;
+    let offset = fs::metadata(&path).ok()?.len();
+    Some(MinecraftLogSnapshot { path, offset })
+}
+
+fn diagnosis_after_snapshot(snapshot: Option<MinecraftLogSnapshot>) -> Option<MinecraftDiagnosis> {
+    let snapshot = snapshot?;
+    let log = read_log_tail(&snapshot.path, Some(snapshot.offset)).ok()?;
+    diagnosis_for_log(&log, minecraft_instance_name(&snapshot.path))
+}
+
+async fn diagnosis_after_snapshot_with_retry(
+    snapshot: Option<MinecraftLogSnapshot>,
+) -> Option<MinecraftDiagnosis> {
+    for attempt in 0..8 {
+        if let Some(diagnosis) = diagnosis_after_snapshot(snapshot.clone()) {
+            return Some(diagnosis);
+        }
+        if attempt < 7 {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
+    }
+    None
+}
+
+#[tauri::command]
+fn diagnose_minecraft_logs() -> MinecraftDiagnosis {
+    let Some(path) = newest_minecraft_log() else {
+        return MinecraftDiagnosis {
+            status: "info".into(),
+            code: "log-not-found".into(),
+            title: "没有找到 Minecraft 日志".into(),
+            summary: "方桥没有在常见启动器目录中找到最近的 latest.log。".into(),
+            action: "确认 Minecraft 已启动；如果使用自定义游戏目录，请手动检查该实例的 logs/latest.log。".into(),
+            instance_name: "Minecraft".into(),
+            environment: None,
+            evidence: None,
+        };
+    };
+    let instance_name = minecraft_instance_name(&path);
+    match read_log_tail(&path, None) {
+        Ok(log) => diagnosis_for_log(&log, instance_name.clone()).unwrap_or(MinecraftDiagnosis {
+            status: "info".into(),
+            code: "no-known-error".into(),
+            title: "没有检测到已知连接错误".into(),
+            summary: "最近的 Minecraft 日志中没有出现方桥目前能够识别的握手、版本或端口错误。"
+                .into(),
+            action:
+                "重现一次连接失败后立即再次分析；如仍无结果，请同时提供房主和朋友的 latest.log。"
+                    .into(),
+            instance_name,
+            environment: forge_environment(&log),
+            evidence: None,
+        }),
+        Err(message) => MinecraftDiagnosis {
+            status: "warning".into(),
+            code: "log-read-failed".into(),
+            title: "无法读取 Minecraft 日志".into(),
+            summary: message,
+            action: "检查游戏目录权限后重试。".into(),
+            instance_name,
+            environment: None,
+            evidence: None,
+        },
+    }
+}
+
+fn random_secret() -> Result<[u8; 32], String> {
+    let mut bytes = [0_u8; 32];
+    getrandom::fill(&mut bytes).map_err(|error| format!("无法生成安全随机数：{error}"))?;
+    Ok(bytes)
+}
+
+fn public_key_base64(secret_bytes: [u8; 32]) -> String {
+    let secret = StaticSecret::from(secret_bytes);
+    let public = PublicKey::from(&secret);
+    STANDARD_NO_PAD.encode(public.as_bytes())
+}
+
+fn decode_public_key(encoded: &str) -> Result<PublicKey, String> {
+    let bytes = STANDARD_NO_PAD
+        .decode(encoded)
+        .map_err(|_| "对端公钥格式无效。".to_string())?;
+    let key: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| "对端公钥长度无效。".to_string())?;
+    Ok(PublicKey::from(key))
+}
+
+fn derive_shared_key(
+    secret_bytes: [u8; 32],
+    peer_public_key: &str,
+    room_code: &str,
+) -> Result<[u8; 32], String> {
+    let secret = StaticSecret::from(secret_bytes);
+    let peer = decode_public_key(peer_public_key)?;
+    let shared = secret.diffie_hellman(&peer);
+    let hkdf = Hkdf::<Sha256>::new(Some(room_code.as_bytes()), shared.as_bytes());
+    let mut key = [0_u8; 32];
+    hkdf.expand(b"fangqiao-stream-v1", &mut key)
+        .map_err(|_| "无法派生会话密钥。".to_string())?;
+    Ok(key)
+}
+
+fn encrypt_frame(key: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| "无法初始化加密器。".to_string())?;
+    let mut nonce_bytes = [0_u8; 12];
+    getrandom::fill(&mut nonce_bytes).map_err(|error| format!("无法生成加密随机数：{error}"))?;
+    let ciphertext = cipher
+        .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
+        .map_err(|_| "数据加密失败。".to_string())?;
+    let mut frame = Vec::with_capacity(nonce_bytes.len() + ciphertext.len());
+    frame.extend_from_slice(&nonce_bytes);
+    frame.extend_from_slice(&ciphertext);
+    Ok(frame)
+}
+
+fn decrypt_frame(key: &[u8; 32], frame: &[u8]) -> Result<Vec<u8>, String> {
+    if frame.len() < 28 {
+        return Err("收到过短的加密数据帧。".to_string());
+    }
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| "无法初始化解密器。".to_string())?;
+    cipher
+        .decrypt(Nonce::from_slice(&frame[..12]), &frame[12..])
+        .map_err(|_| "数据认证失败，连接已关闭。".to_string())
+}
+
+async fn send_json(socket: &mut RelaySocket, payload: Value) -> Result<(), String> {
+    socket
+        .send(Message::Text(payload.to_string().into()))
+        .await
+        .map_err(|error| format!("发送中继消息失败：{error}"))
+}
+
+async fn next_json(socket: &mut RelaySocket) -> Result<Value, String> {
+    loop {
+        match socket.next().await {
+            Some(Ok(Message::Text(text))) => {
+                return serde_json::from_str(&text)
+                    .map_err(|error| format!("中继返回了无效消息：{error}"));
+            }
+            Some(Ok(Message::Close(frame))) => {
+                let reason = frame
+                    .map(|value| value.reason.to_string())
+                    .unwrap_or_else(|| "中继连接已关闭".to_string());
+                return Err(reason);
+            }
+            Some(Ok(_)) => continue,
+            Some(Err(error)) => return Err(format!("中继连接错误：{error}")),
+            None => return Err("中继连接意外结束。".to_string()),
+        }
+    }
+}
+
+fn parse_lan_announcement(message: &str, source_ip: &str) -> Option<LocalWorld> {
+    let motd_start = message.find("[MOTD]")? + "[MOTD]".len();
+    let motd_end = message[motd_start..].find("[/MOTD]")? + motd_start;
+    let port_start = message.find("[AD]")? + "[AD]".len();
+    let port_end = message[port_start..].find("[/AD]")? + port_start;
+    let port = message[port_start..port_end].parse::<u16>().ok()?;
+    let motd = message[motd_start..motd_end].trim().to_string();
+    let host = source_ip.to_string();
+    Some(LocalWorld {
+        motd: if motd.is_empty() {
+            "本地世界".to_string()
+        } else {
+            motd
+        },
+        endpoint: format!("{host}:{port}"),
+        host,
+        port,
+        source: "multicast".to_string(),
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum LanLogEvent {
+    Opened(u16),
+    Closed,
+}
+
+#[derive(Default)]
+struct LogDiscovery {
+    worlds: Vec<LocalWorld>,
+    logs_checked: usize,
+    saw_open_record: bool,
+    saw_closed_or_stale: bool,
+}
+
+fn parse_port_after_marker(line: &str, marker: &str) -> Option<u16> {
+    let remainder = line.split_once(marker)?.1;
+    let digits: String = remainder
+        .chars()
+        .skip_while(|character| !character.is_ascii_digit())
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse::<u16>().ok().filter(|port| *port > 0)
+}
+
+fn lan_log_event(line: &str) -> Option<LanLogEvent> {
+    if line.contains("Stopping server") {
+        return Some(LanLogEvent::Closed);
+    }
+    [
+        "Started serving on",
+        "Local game hosted on port",
+        "本地游戏已在端口",
+    ]
+    .iter()
+    .find_map(|marker| parse_port_after_marker(line, marker))
+    .map(LanLogEvent::Opened)
+}
+
+fn active_lan_port_from_log(path: &Path) -> Result<(Option<u16>, bool, bool), String> {
+    let file = fs::File::open(path)
+        .map_err(|error| format!("无法读取 Minecraft 日志 {}：{error}", path.display()))?;
+    let mut last_event = None;
+    let mut saw_open_record = false;
+    let mut saw_closed_record = false;
+    for line in StdBufReader::new(file).lines().map_while(Result::ok) {
+        if let Some(event) = lan_log_event(&line) {
+            saw_open_record |= matches!(event, LanLogEvent::Opened(_));
+            saw_closed_record |= matches!(event, LanLogEvent::Closed);
+            last_event = Some(event);
+        }
+    }
+    let port = match last_event {
+        Some(LanLogEvent::Opened(port)) => Some(port),
+        _ => None,
+    };
+    Ok((port, saw_open_record, saw_closed_record))
+}
+
+fn local_tcp_port_open(port: u16) -> bool {
+    let address = std::net::SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+    std::net::TcpStream::connect_timeout(&address, Duration::from_millis(350)).is_ok()
+}
+
+fn discover_worlds_from_logs() -> LogDiscovery {
+    let mut discovery = LogDiscovery::default();
+    let mut worlds = HashMap::new();
+    for path in minecraft_log_candidates() {
+        discovery.logs_checked += 1;
+        let Ok((port, saw_open_record, saw_closed_record)) = active_lan_port_from_log(&path) else {
+            continue;
+        };
+        discovery.saw_open_record |= saw_open_record;
+        discovery.saw_closed_or_stale |= saw_closed_record;
+        let Some(port) = port else {
+            continue;
+        };
+        if !local_tcp_port_open(port) {
+            discovery.saw_closed_or_stale = true;
+            continue;
+        }
+        let instance = minecraft_instance_name(&path);
+        let endpoint = format!("127.0.0.1:{port}");
+        worlds.insert(
+            endpoint.clone(),
+            LocalWorld {
+                motd: format!("{instance}（日志自动识别）"),
+                host: "127.0.0.1".to_string(),
+                port,
+                endpoint,
+                source: "log".to_string(),
+            },
+        );
+    }
+    discovery.worlds = worlds.into_values().collect();
+    discovery
+        .worlds
+        .sort_by(|left, right| left.endpoint.cmp(&right.endpoint));
+    discovery
+}
+
+fn discover_worlds_from_multicast(timeout_ms: u64) -> Result<Vec<LocalWorld>, String> {
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
+        .map_err(|error| format!("无法创建局域网监听器：{error}"))?;
+    socket
+        .set_reuse_address(true)
+        .map_err(|error| format!("无法设置端口复用：{error}"))?;
+    #[cfg(unix)]
+    socket
+        .set_reuse_port(true)
+        .map_err(|error| format!("无法设置端口复用：{error}"))?;
+    socket
+        .bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 4445).into())
+        .map_err(|error| format!("无法监听 Minecraft 局域网公告：{error}"))?;
+    let multicast_group = Ipv4Addr::new(224, 0, 2, 60);
+    let mut joined_interface = false;
+    if let Ok(interfaces) = if_addrs::get_if_addrs() {
+        for interface in interfaces {
+            if interface.is_loopback() || !interface.is_oper_up() {
+                continue;
+            }
+            if let std::net::IpAddr::V4(ip) = interface.ip() {
+                if socket.join_multicast_v4(&multicast_group, &ip).is_ok() {
+                    joined_interface = true;
+                }
+            }
+        }
+    }
+    if !joined_interface {
+        socket
+            .join_multicast_v4(&multicast_group, &Ipv4Addr::UNSPECIFIED)
+            .map_err(|error| format!("无法加入局域网公告组：{error}"))?;
+    }
+    socket
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .map_err(|error| format!("无法设置监听超时：{error}"))?;
+
+    let udp: std::net::UdpSocket = socket.into();
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut buffer = [0_u8; 2_048];
+    let mut worlds: HashMap<String, LocalWorld> = HashMap::new();
+
+    while Instant::now() < deadline {
+        match udp.recv_from(&mut buffer) {
+            Ok((length, source)) => {
+                let message = String::from_utf8_lossy(&buffer[..length]);
+                if let Some(world) = parse_lan_announcement(&message, &source.ip().to_string()) {
+                    worlds.insert(world.endpoint.clone(), world);
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(error) => return Err(format!("读取局域网公告失败：{error}")),
+        }
+    }
+
+    let mut results: Vec<_> = worlds.into_values().collect();
+    results.sort_by(|left, right| left.endpoint.cmp(&right.endpoint));
+    Ok(results)
+}
+
+fn empty_discovery_result(logs: &LogDiscovery) -> DiscoveryResult {
+    if logs.saw_closed_or_stale {
+        DiscoveryResult {
+            worlds: Vec::new(),
+            status: "closed".to_string(),
+            message: "找到了 Minecraft 日志和上次开放的端口，但该端口目前没有监听。请进入世界后重新“对局域网开放”，再点击重新扫描。".to_string(),
+        }
+    } else if logs.logs_checked > 0 {
+        DiscoveryResult {
+            worlds: Vec::new(),
+            status: "not-open".to_string(),
+            message: "已经找到 Minecraft 日志，但还没有检测到“对局域网开放”的端口记录。请先在游戏中开放世界。".to_string(),
+        }
+    } else {
+        DiscoveryResult {
+            worlds: Vec::new(),
+            status: "no-log".to_string(),
+            message: "没有收到局域网广播，也没有在常见启动器目录中找到 Minecraft 日志。你仍可手动输入聊天栏显示的端口。".to_string(),
+        }
+    }
+}
+
+#[tauri::command]
+async fn discover_worlds(timeout_ms: Option<u64>) -> Result<DiscoveryResult, String> {
+    let initial_logs = tokio::task::spawn_blocking(discover_worlds_from_logs)
+        .await
+        .map_err(|error| format!("Minecraft 日志发现任务失败：{error}"))?;
+    if !initial_logs.worlds.is_empty() {
+        return Ok(DiscoveryResult {
+            worlds: initial_logs.worlds,
+            status: "found-log".to_string(),
+            message: "已从 Minecraft latest.log 自动识别正在监听的本地端口，无需依赖局域网广播。"
+                .to_string(),
+        });
+    }
+
+    let timeout_ms = timeout_ms.unwrap_or(6_000).clamp(1_500, 12_000);
+    let multicast_worlds =
+        tokio::task::spawn_blocking(move || discover_worlds_from_multicast(timeout_ms))
+            .await
+            .map_err(|error| format!("局域网发现任务失败：{error}"))??;
+    if !multicast_worlds.is_empty() {
+        return Ok(DiscoveryResult {
+            worlds: multicast_worlds,
+            status: "found-multicast".to_string(),
+            message: "已通过 Minecraft 局域网广播发现世界。".to_string(),
+        });
+    }
+
+    let final_logs = tokio::task::spawn_blocking(discover_worlds_from_logs)
+        .await
+        .map_err(|error| format!("Minecraft 日志发现任务失败：{error}"))?;
+    Ok(empty_discovery_result(&final_logs))
+}
+
+#[tauri::command]
+async fn check_relay(relay_url: String) -> RelayStatus {
+    let normalized = relay_url.trim().trim_end_matches('/');
+    let embedded = normalized == "ws://127.0.0.1:8787"
+        || normalized == "ws://localhost:8787"
+        || normalized == "ws://[::1]:8787";
+    let Ok(control_url) = relay_endpoint(normalized, "/control") else {
+        return RelayStatus {
+            online: false,
+            embedded,
+            message: "中继地址必须以 ws:// 或 wss:// 开头。".to_string(),
+        };
+    };
+
+    match tokio::time::timeout(Duration::from_secs(3), connect_async(&control_url)).await {
+        Ok(Ok((mut socket, _))) => {
+            let _ = socket.close(None).await;
+            RelayStatus {
+                online: true,
+                embedded,
+                message: if embedded {
+                    "内置中继已就绪。".to_string()
+                } else if normalized.starts_with("wss://") {
+                    "公网加密中继可用，远程房间可以创建。".to_string()
+                } else {
+                    "中继服务在线。".to_string()
+                },
+            }
+        }
+        Ok(Err(error)) => RelayStatus {
+            online: false,
+            embedded,
+            message: format!("无法连接中继：{error}"),
+        },
+        Err(_) => RelayStatus {
+            online: false,
+            embedded,
+            message: "连接中继超时。".to_string(),
+        },
+    }
+}
+
+#[tauri::command]
+async fn create_room(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: CreateRoomInput,
+) -> Result<RoomCreated, String> {
+    if input.target_port == 0 {
+        return Err("请选择有效的本地游戏端口。".to_string());
+    }
+
+    end_current_session(&state).await;
+    let secret_bytes = random_secret()?;
+    let public_key = public_key_base64(secret_bytes);
+    let control_url = relay_endpoint(&input.relay_url, "/control")?;
+    let (mut socket, _) = connect_async(&control_url)
+        .await
+        .map_err(|error| format!("无法连接中继服务：{error}"))?;
+
+    send_json(
+        &mut socket,
+        json!({
+            "type": "create_room",
+            "nickname": input.nickname,
+            "hostPublicKey": public_key,
+            "ttlMinutes": input.ttl_minutes,
+        }),
+    )
+    .await?;
+
+    let response = tokio::time::timeout(Duration::from_secs(10), next_json(&mut socket))
+        .await
+        .map_err(|_| "创建房间超时。".to_string())??;
+    if response["type"] != "room_created" {
+        return Err(response["message"]
+            .as_str()
+            .unwrap_or("中继服务拒绝创建房间。")
+            .to_string());
+    }
+
+    let code = response["code"]
+        .as_str()
+        .ok_or_else(|| "中继没有返回房间码。".to_string())?
+        .to_string();
+    let expires_at = response["expiresAt"]
+        .as_u64()
+        .ok_or_else(|| "中继没有返回房间有效期。".to_string())?;
+    let (share_relay_url, relay_scope) = share_target(&input.relay_url, preferred_lan_ipv4());
+    let share_code = format_share_code(&code, &share_relay_url);
+    let keys: SharedKeys = Arc::new(Mutex::new(HashMap::new()));
+    let (command_tx, command_rx) = mpsc::unbounded_channel();
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+
+    tokio::spawn(run_host_control(
+        app,
+        socket,
+        command_rx,
+        cancel_rx,
+        input.relay_url.clone(),
+        code.clone(),
+        input.target_port,
+        secret_bytes,
+        keys,
+    ));
+
+    *state.session.lock().await = Some(SessionHandle {
+        command_tx,
+        cancel_tx,
+    });
+
+    Ok(RoomCreated {
+        code,
+        share_code,
+        share_relay_url,
+        relay_scope,
+        expires_at,
+        target_port: input.target_port,
+        relay_url: input.relay_url,
+    })
+}
+
+async fn run_host_control(
+    app: AppHandle,
+    socket: RelaySocket,
+    mut commands: mpsc::UnboundedReceiver<ControlCommand>,
+    mut cancel: watch::Receiver<bool>,
+    relay_url: String,
+    room_code: String,
+    target_port: u16,
+    secret_bytes: [u8; 32],
+    keys: SharedKeys,
+) {
+    let (mut writer, mut reader) = socket.split();
+    let mut pending_public_keys: HashMap<String, String> = HashMap::new();
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(20));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    heartbeat.tick().await;
+
+    loop {
+        tokio::select! {
+            _ = heartbeat.tick() => {
+                if writer.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break;
+                }
+            }
+            _ = cancel.changed() => {
+                let _ = writer.send(Message::Text(json!({"type":"leave_room"}).to_string().into())).await;
+                let _ = writer.close().await;
+                break;
+            }
+            Some(command) = commands.recv() => {
+                match command {
+                    ControlCommand::Decide { request_id, approved } => {
+                        if approved {
+                            if let Some(peer_key) = pending_public_keys.get(&request_id) {
+                                match derive_shared_key(secret_bytes, peer_key, &room_code) {
+                                    Ok(key) => {
+                                        keys.lock().await.insert(request_id.clone(), key);
+                                    }
+                                    Err(message) => {
+                                        emit_session_event(&app, SessionEvent {
+                                            kind: "error".into(),
+                                            request_id: Some(request_id.clone()),
+                                            nickname: None,
+                                            message: Some(message),
+                                            connection_id: None,
+                                        });
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        let payload = json!({
+                            "type": "join_decision",
+                            "requestId": request_id,
+                            "approved": approved,
+                        });
+                        let _ = writer.send(Message::Text(payload.to_string().into())).await;
+                    }
+                    ControlCommand::Leave => {
+                        let _ = writer.send(Message::Text(json!({"type":"leave_room"}).to_string().into())).await;
+                        let _ = writer.close().await;
+                        break;
+                    }
+                }
+            }
+            message = reader.next() => {
+                let Some(message) = message else { break; };
+                match message {
+                    Ok(Message::Text(text)) => {
+                        let Ok(value) = serde_json::from_str::<Value>(&text) else { continue; };
+                        match value["type"].as_str().unwrap_or_default() {
+                            "join_request" => {
+                                let request_id = value["requestId"].as_str().unwrap_or_default().to_string();
+                                let nickname = value["nickname"].as_str().unwrap_or("好友").to_string();
+                                let public_key = value["clientPublicKey"].as_str().unwrap_or_default().to_string();
+                                pending_public_keys.insert(request_id.clone(), public_key);
+                                emit_session_event(&app, SessionEvent {
+                                    kind: "join-request".into(),
+                                    request_id: Some(request_id),
+                                    nickname: Some(nickname),
+                                    message: None,
+                                    connection_id: None,
+                                });
+                            }
+                            "guest_joined" => {
+                                emit_session_event(&app, SessionEvent {
+                                    kind: "guest-joined".into(),
+                                    request_id: value["requestId"].as_str().map(str::to_string),
+                                    nickname: value["nickname"].as_str().map(str::to_string),
+                                    message: None,
+                                    connection_id: None,
+                                });
+                            }
+                            "guest_left" => {
+                                emit_session_event(&app, SessionEvent {
+                                    kind: "guest-left".into(),
+                                    request_id: value["requestId"].as_str().map(str::to_string),
+                                    nickname: value["nickname"].as_str().map(str::to_string),
+                                    message: None,
+                                    connection_id: None,
+                                });
+                            }
+                            "stream_requested" => {
+                                let request_id = value["requestId"].as_str().unwrap_or_default().to_string();
+                                let connection_id = value["connectionId"].as_str().unwrap_or_default().to_string();
+                                if let Some(key) = keys.lock().await.get(&request_id).copied() {
+                                    let app_for_stream = app.clone();
+                                    let relay_for_stream = relay_url.clone();
+                                    let code_for_stream = room_code.clone();
+                                    tokio::spawn(async move {
+                                        let log_snapshot = minecraft_log_snapshot();
+                                        let result = run_host_stream(
+                                            &relay_for_stream,
+                                            &code_for_stream,
+                                            &request_id,
+                                            &connection_id,
+                                            target_port,
+                                            key,
+                                        ).await;
+                                        if let Some(diagnosis) =
+                                            diagnosis_after_snapshot_with_retry(log_snapshot).await
+                                        {
+                                            emit_minecraft_diagnosis(&app_for_stream, diagnosis);
+                                        }
+                                        if let Err(message) = result {
+                                            emit_session_event(&app_for_stream, SessionEvent {
+                                                kind: "error".into(),
+                                                request_id: Some(request_id),
+                                                nickname: None,
+                                                message: Some(message),
+                                                connection_id: Some(connection_id),
+                                            });
+                                        }
+                                    });
+                                }
+                            }
+                            "room_expired" => {
+                                emit_session_event(&app, SessionEvent {
+                                    kind: "room-expired".into(),
+                                    request_id: None,
+                                    nickname: None,
+                                    message: Some("房间已经过期。".into()),
+                                    connection_id: None,
+                                });
+                                break;
+                            }
+                            "error" => {
+                                emit_session_event(&app, SessionEvent {
+                                    kind: "error".into(),
+                                    request_id: None,
+                                    nickname: None,
+                                    message: value["message"].as_str().map(str::to_string),
+                                    connection_id: None,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(Message::Close(_)) | Err(_) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    emit_session_event(
+        &app,
+        SessionEvent {
+            kind: "session-ended".into(),
+            request_id: None,
+            nickname: None,
+            message: Some("与中继服务的连接已结束。".into()),
+            connection_id: None,
+        },
+    );
+}
+
+async fn run_host_stream(
+    relay_url: &str,
+    code: &str,
+    request_id: &str,
+    connection_id: &str,
+    target_port: u16,
+    key: [u8; 32],
+) -> Result<(), String> {
+    let tcp = TcpStream::connect(("127.0.0.1", target_port))
+        .await
+        .map_err(|error| format!("无法连接本地世界 127.0.0.1:{target_port}：{error}"))?;
+    run_encrypted_stream(relay_url, code, request_id, connection_id, "host", tcp, key).await
+}
+
+#[tauri::command]
+async fn respond_join_request(
+    state: State<'_, AppState>,
+    request_id: String,
+    approved: bool,
+) -> Result<(), String> {
+    let guard = state.session.lock().await;
+    let session = guard
+        .as_ref()
+        .ok_or_else(|| "当前没有正在运行的房间。".to_string())?;
+    session
+        .command_tx
+        .send(ControlCommand::Decide {
+            request_id,
+            approved,
+        })
+        .map_err(|_| "房间控制通道已经关闭。".to_string())
+}
+
+#[tauri::command]
+async fn join_room(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: JoinRoomInput,
+) -> Result<RoomJoined, String> {
+    end_current_session(&state).await;
+    let (code, effective_relay_url, used_invite_relay) =
+        parse_join_target(&input.code, &input.relay_url)?;
+
+    let secret_bytes = random_secret()?;
+    let public_key = public_key_base64(secret_bytes);
+    let control_url = relay_endpoint(&effective_relay_url, "/control")?;
+    let (mut socket, _) = connect_async(&control_url)
+        .await
+        .map_err(|error| {
+            if used_invite_relay {
+                format!(
+                    "无法连接房主的中继 {effective_relay_url}：{error}。请确认两台电脑在同一局域网，或使用公网 wss:// 中继。"
+                )
+            } else {
+                format!("无法连接中继服务：{error}")
+            }
+        })?;
+    send_json(
+        &mut socket,
+        json!({
+            "type": "join_room",
+            "code": code,
+            "nickname": input.nickname,
+            "clientPublicKey": public_key,
+        }),
+    )
+    .await?;
+
+    let mut request_id = String::new();
+    let approval = tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            let value = next_json(&mut socket).await?;
+            match value["type"].as_str().unwrap_or_default() {
+                "join_pending" => {
+                    request_id = value["requestId"].as_str().unwrap_or_default().to_string();
+                    emit_session_event(
+                        &app,
+                        SessionEvent {
+                            kind: "join-pending".into(),
+                            request_id: Some(request_id.clone()),
+                            nickname: value["hostNickname"].as_str().map(str::to_string),
+                            message: Some("正在等待房主批准。".into()),
+                            connection_id: None,
+                        },
+                    );
+                }
+                "join_approved" => return Ok::<Value, String>(value),
+                "join_rejected" => {
+                    return Err(value["reason"]
+                        .as_str()
+                        .unwrap_or("加入请求被拒绝。")
+                        .to_string())
+                }
+                "room_closed" => {
+                    return Err(value["reason"]
+                        .as_str()
+                        .unwrap_or("房间已经关闭。")
+                        .to_string())
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .map_err(|_| "等待房主批准超时。".to_string())??;
+
+    let host_public_key = approval["hostPublicKey"]
+        .as_str()
+        .ok_or_else(|| "房主没有提供加密公钥。".to_string())?;
+    let shared_key = derive_shared_key(secret_bytes, host_public_key, &code)?;
+    let host_nickname = approval["hostNickname"]
+        .as_str()
+        .unwrap_or("房主")
+        .to_string();
+    let expires_at = approval["expiresAt"].as_u64().unwrap_or_default();
+    if request_id.is_empty() {
+        request_id = approval["requestId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+    }
+
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .map_err(|error| format!("无法创建本地连接端口：{error}"))?;
+    let local_port = listener
+        .local_addr()
+        .map_err(|error| format!("无法读取本地连接端口：{error}"))?
+        .port();
+
+    let (command_tx, command_rx) = mpsc::unbounded_channel();
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    tokio::spawn(run_guest_control(
+        app.clone(),
+        socket,
+        command_rx,
+        cancel_rx.clone(),
+    ));
+    tokio::spawn(run_guest_listener(
+        app,
+        listener,
+        cancel_rx,
+        effective_relay_url.clone(),
+        code.clone(),
+        request_id.clone(),
+        shared_key,
+    ));
+
+    *state.session.lock().await = Some(SessionHandle {
+        command_tx,
+        cancel_tx,
+    });
+
+    Ok(RoomJoined {
+        code,
+        request_id,
+        host_nickname,
+        local_port,
+        expires_at,
+        relay_url: effective_relay_url,
+        used_invite_relay,
+    })
+}
+
+async fn run_guest_control(
+    app: AppHandle,
+    socket: RelaySocket,
+    mut commands: mpsc::UnboundedReceiver<ControlCommand>,
+    mut cancel: watch::Receiver<bool>,
+) {
+    let (mut writer, mut reader) = socket.split();
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(20));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    heartbeat.tick().await;
+    loop {
+        tokio::select! {
+            _ = heartbeat.tick() => {
+                if writer.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break;
+                }
+            }
+            _ = cancel.changed() => {
+                let _ = writer.send(Message::Text(json!({"type":"leave_room"}).to_string().into())).await;
+                let _ = writer.close().await;
+                break;
+            }
+            Some(command) = commands.recv() => {
+                if matches!(command, ControlCommand::Leave) {
+                    let _ = writer.send(Message::Text(json!({"type":"leave_room"}).to_string().into())).await;
+                    let _ = writer.close().await;
+                    break;
+                }
+            }
+            message = reader.next() => {
+                match message {
+                    Some(Ok(Message::Text(text))) => {
+                        if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                            if value["type"] == "room_closed" {
+                                emit_session_event(&app, SessionEvent {
+                                    kind: "room-closed".into(),
+                                    request_id: None,
+                                    nickname: None,
+                                    message: value["reason"].as_str().map(str::to_string),
+                                    connection_id: None,
+                                });
+                                break;
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+async fn run_guest_listener(
+    app: AppHandle,
+    listener: TcpListener,
+    mut cancel: watch::Receiver<bool>,
+    relay_url: String,
+    code: String,
+    request_id: String,
+    key: [u8; 32],
+) {
+    loop {
+        tokio::select! {
+            _ = cancel.changed() => break,
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((tcp, _)) => {
+                        let connection_id = Uuid::new_v4().to_string();
+                        let app_for_stream = app.clone();
+                        let relay_for_stream = relay_url.clone();
+                        let code_for_stream = code.clone();
+                        let request_for_stream = request_id.clone();
+                        tokio::spawn(async move {
+                            emit_session_event(&app_for_stream, SessionEvent {
+                                kind: "game-connected".into(),
+                                request_id: Some(request_for_stream.clone()),
+                                nickname: None,
+                                message: Some("Minecraft 已连接到本地桥接端口。".into()),
+                                connection_id: Some(connection_id.clone()),
+                            });
+                            let log_snapshot = minecraft_log_snapshot();
+                            let result = run_encrypted_stream(
+                                &relay_for_stream,
+                                &code_for_stream,
+                                &request_for_stream,
+                                &connection_id,
+                                "guest",
+                                tcp,
+                                key,
+                            ).await;
+                            emit_session_event(&app_for_stream, SessionEvent {
+                                kind: "game-disconnected".into(),
+                                request_id: Some(request_for_stream.clone()),
+                                nickname: None,
+                                message: Some("Minecraft 已断开本地桥接端口。".into()),
+                                connection_id: Some(connection_id.clone()),
+                            });
+                            if let Some(diagnosis) =
+                                diagnosis_after_snapshot_with_retry(log_snapshot).await
+                            {
+                                emit_minecraft_diagnosis(&app_for_stream, diagnosis);
+                            }
+                            if let Err(message) = result {
+                                emit_session_event(&app_for_stream, SessionEvent {
+                                    kind: "error".into(),
+                                    request_id: Some(request_for_stream),
+                                    nickname: None,
+                                    message: Some(message),
+                                    connection_id: Some(connection_id),
+                                });
+                            }
+                        });
+                    }
+                    Err(error) => {
+                        emit_session_event(&app, SessionEvent {
+                            kind: "error".into(),
+                            request_id: None,
+                            nickname: None,
+                            message: Some(format!("本地桥接端口发生错误：{error}")),
+                            connection_id: None,
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn run_encrypted_stream(
+    relay_url: &str,
+    code: &str,
+    request_id: &str,
+    connection_id: &str,
+    role: &str,
+    tcp: TcpStream,
+    key: [u8; 32],
+) -> Result<(), String> {
+    let stream_url = relay_endpoint(relay_url, "/stream")?;
+    let (mut websocket, _) = connect_async(&stream_url)
+        .await
+        .map_err(|error| format!("无法打开中继数据流：{error}"))?;
+    send_json(
+        &mut websocket,
+        json!({
+            "type": "open_stream",
+            "role": role,
+            "code": code,
+            "requestId": request_id,
+            "connectionId": connection_id,
+        }),
+    )
+    .await?;
+
+    let ready = tokio::time::timeout(Duration::from_secs(15), next_json(&mut websocket))
+        .await
+        .map_err(|_| "等待数据流配对超时。".to_string())??;
+    if ready["type"] != "stream_ready" {
+        return Err("中继没有正确配对数据流。".to_string());
+    }
+
+    let (mut tcp_read, mut tcp_write) = tcp.into_split();
+    let (mut ws_write, mut ws_read) = websocket.split();
+    let mut buffer = vec![0_u8; 64 * 1024];
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(20));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    heartbeat.tick().await;
+
+    loop {
+        tokio::select! {
+            _ = heartbeat.tick() => {
+                ws_write.send(Message::Ping(Vec::new().into())).await
+                    .map_err(|error| format!("发送连接保活消息失败：{error}"))?;
+            }
+            read = tcp_read.read(&mut buffer) => {
+                let length = read.map_err(|error| format!("读取本地连接失败：{error}"))?;
+                if length == 0 {
+                    let _ = ws_write.close().await;
+                    break;
+                }
+                let frame = encrypt_frame(&key, &buffer[..length])?;
+                ws_write.send(Message::Binary(frame.into())).await
+                    .map_err(|error| format!("发送加密数据失败：{error}"))?;
+            }
+            message = ws_read.next() => {
+                match message {
+                    Some(Ok(Message::Binary(frame))) => {
+                        let plaintext = decrypt_frame(&key, &frame)?;
+                        tcp_write.write_all(&plaintext).await
+                            .map_err(|error| format!("写入本地连接失败：{error}"))?;
+                    }
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn end_current_session(state: &State<'_, AppState>) {
+    if let Some(session) = state.session.lock().await.take() {
+        let _ = session.cancel_tx.send(true);
+        let _ = session.command_tx.send(ControlCommand::Leave);
+    }
+}
+
+#[tauri::command]
+async fn end_session(state: State<'_, AppState>) -> Result<(), String> {
+    end_current_session(&state).await;
+    stop_quick_tunnel_inner(&state).await;
+    Ok(())
+}
+
+#[tauri::command]
+fn platform_name() -> &'static str {
+    std::env::consts::OS
+}
+
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .setup(|_| {
+            match std::net::TcpListener::bind(("0.0.0.0", 8787)) {
+                Ok(listener) => {
+                    tauri::async_runtime::spawn(async move {
+                        if let Err(message) = relay::serve(listener).await {
+                            eprintln!("{message}");
+                        }
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                    // An existing 方桥 instance or a separately deployed local relay owns the port.
+                }
+                Err(error) => eprintln!("无法监听内置中继端口 8787：{error}"),
+            }
+            Ok(())
+        })
+        .manage(AppState::default())
+        .invoke_handler(tauri::generate_handler![
+            discover_worlds,
+            check_relay,
+            cloudflared_status,
+            install_cloudflared,
+            start_quick_tunnel,
+            stop_quick_tunnel,
+            diagnose_minecraft_logs,
+            create_room,
+            respond_join_request,
+            join_room,
+            end_session,
+            platform_name,
+        ])
+        .run(tauri::generate_context!())
+        .expect("启动方桥失败");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_minecraft_lan_announcement() {
+        let world =
+            parse_lan_announcement("[MOTD]Lucky 的世界[/MOTD][AD]53021[/AD]", "192.168.1.20")
+                .expect("announcement should parse");
+        assert_eq!(world.motd, "Lucky 的世界");
+        assert_eq!(world.port, 53021);
+        assert_eq!(world.endpoint, "192.168.1.20:53021");
+    }
+
+    #[test]
+    fn rejects_incomplete_lan_announcement() {
+        assert!(parse_lan_announcement("[MOTD]No port[/MOTD]", "127.0.0.1").is_none());
+    }
+
+    #[test]
+    fn parses_english_and_chinese_lan_log_events() {
+        assert_eq!(
+            lan_log_event("[Render thread/INFO] [IntegratedServer/]: Started serving on 64513"),
+            Some(LanLogEvent::Opened(64513))
+        );
+        assert_eq!(
+            lan_log_event("[CHAT] Local game hosted on port 53021"),
+            Some(LanLogEvent::Opened(53021))
+        );
+        assert_eq!(
+            lan_log_event("[System] [CHAT] 本地游戏已在端口[25567]上开启"),
+            Some(LanLogEvent::Opened(25567))
+        );
+        assert_eq!(
+            lan_log_event("[MinecraftServer/]: Stopping server"),
+            Some(LanLogEvent::Closed)
+        );
+    }
+
+    #[test]
+    fn validates_a_listening_local_port() {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(local_tcp_port_open(port));
+    }
+
+    #[test]
+    fn ignores_a_log_port_after_the_integrated_server_stops() {
+        let path = std::env::temp_dir().join(format!("fangqiao-{}.log", Uuid::new_v4()));
+        fs::write(
+            &path,
+            "[IntegratedServer/]: Started serving on 64513\n[MinecraftServer/]: Stopping server\n",
+        )
+        .unwrap();
+        let (port, saw_open, saw_closed) = active_lan_port_from_log(&path).unwrap();
+        let _ = fs::remove_file(path);
+        assert_eq!(port, None);
+        assert!(saw_open);
+        assert!(saw_closed);
+    }
+
+    #[test]
+    fn maps_supported_cloudflared_assets() {
+        assert_eq!(
+            cloudflared_asset_name("macos", "aarch64").unwrap(),
+            "cloudflared-darwin-arm64.tgz"
+        );
+        assert_eq!(
+            cloudflared_asset_name("windows", "x86_64").unwrap(),
+            "cloudflared-windows-amd64.exe"
+        );
+        assert!(cloudflared_asset_name("windows", "aarch64").is_err());
+    }
+
+    #[test]
+    fn extracts_and_converts_quick_tunnel_url() {
+        assert_eq!(
+            extract_quick_tunnel_url(
+                "INF +----------------------------------------------------------------+ https://gentle-bridge.trycloudflare.com"
+            )
+            .as_deref(),
+            Some("wss://gentle-bridge.trycloudflare.com")
+        );
+        assert!(extract_quick_tunnel_url("https://example.com").is_none());
+    }
+
+    #[test]
+    fn waits_for_cloudflare_edge_registration_log() {
+        assert!(quick_tunnel_edge_connected(
+            "INF Registered tunnel connection connIndex=0 location=HKG protocol=quic"
+        ));
+        assert!(quick_tunnel_edge_connected(
+            "INF Connection registered connIndex=0 protocol=http2"
+        ));
+        assert!(!quick_tunnel_edge_connected(
+            "INF Requesting new quick Tunnel on trycloudflare.com"
+        ));
+    }
+
+    #[test]
+    fn x25519_key_derivation_matches_on_both_sides() {
+        let host_secret = [7_u8; 32];
+        let guest_secret = [19_u8; 32];
+        let host_public = public_key_base64(host_secret);
+        let guest_public = public_key_base64(guest_secret);
+        let host_key = derive_shared_key(host_secret, &guest_public, "TEST-ROOM").unwrap();
+        let guest_key = derive_shared_key(guest_secret, &host_public, "TEST-ROOM").unwrap();
+        assert_eq!(host_key, guest_key);
+    }
+
+    #[test]
+    fn encrypted_frames_round_trip_and_authenticate() {
+        let key = [42_u8; 32];
+        let encrypted = encrypt_frame(&key, b"hello world").unwrap();
+        assert_ne!(&encrypted[12..], b"hello world");
+        assert_eq!(decrypt_frame(&key, &encrypted).unwrap(), b"hello world");
+
+        let mut tampered = encrypted;
+        *tampered.last_mut().unwrap() ^= 1;
+        assert!(decrypt_frame(&key, &tampered).is_err());
+    }
+
+    #[test]
+    fn encrypted_chunking_preserves_forge_payload_bytes() {
+        let key = [23_u8; 32];
+        let payload: Vec<u8> = (0..180_000)
+            .map(|index| ((index * 31) % 256) as u8)
+            .collect();
+        let mut restored = Vec::with_capacity(payload.len());
+        for chunk in payload.chunks(997) {
+            let encrypted = encrypt_frame(&key, chunk).unwrap();
+            restored.extend_from_slice(&decrypt_frame(&key, &encrypted).unwrap());
+        }
+        assert_eq!(restored, payload);
+    }
+
+    #[test]
+    fn diagnoses_empty_forge_handshake_from_minecraft_log() {
+        let log = r#"
+            forge-1.20.1-47.4.21-universal.jar
+            [Netty Server IO #3/ERROR] Received empty payload on channel fml:handshake
+            Disconnecting player: Unexpected custom data from client
+        "#;
+        let diagnosis = diagnosis_for_log(log, "1.20.1-Forge".into()).unwrap();
+        assert_eq!(diagnosis.code, "forge-empty-handshake");
+        assert_eq!(
+            diagnosis.environment.as_deref(),
+            Some("Minecraft 1.20.1 · Forge 47.4.21")
+        );
+        assert!(diagnosis.action.contains("mods"));
+    }
+
+    #[test]
+    fn formats_lan_share_code_for_another_computer() {
+        let (relay, scope) =
+            share_target("ws://127.0.0.1:8787", Some(Ipv4Addr::new(192, 168, 1, 23)));
+        assert_eq!(relay, "ws://192.168.1.23:8787");
+        assert_eq!(scope, "lan");
+        assert_eq!(
+            format_share_code("ABCD-EFGH", &relay),
+            "ABCD-EFGH@192.168.1.23:8787"
+        );
+    }
+
+    #[test]
+    fn parses_lan_and_public_cross_device_codes() {
+        let (code, relay, used_invite) =
+            parse_join_target("abcd-efgh@192.168.1.23:8787", "ws://127.0.0.1:8787").unwrap();
+        assert_eq!(code, "ABCD-EFGH");
+        assert_eq!(relay, "ws://192.168.1.23:8787");
+        assert!(used_invite);
+
+        let (_, public_relay, _) =
+            parse_join_target("ABCD-EFGH@wss://relay.example.com", "").unwrap();
+        assert_eq!(public_relay, "wss://relay.example.com");
+    }
+}

@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "方桥主窗口所需的最小核心权限",
+  "windows": ["main"],
+  "permissions": [
+    "core:event:default",
+    "process:allow-restart",
+    "updater:default"
+  ]
+}

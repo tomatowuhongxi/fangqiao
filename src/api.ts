@@ -1,0 +1,372 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { relaunch } from "@tauri-apps/plugin-process";
+import {
+  check,
+  type DownloadEvent,
+  type Update,
+} from "@tauri-apps/plugin-updater";
+import packageMetadata from "../package.json";
+import type {
+  AppUpdateInfo,
+  AppUpdateProgress,
+  CloudflaredStatus,
+  DiscoveryResult,
+  LocalWorld,
+  MinecraftDiagnosis,
+  QuickTunnelStarted,
+  RelayHealth,
+  RoomCreated,
+  RoomJoined,
+  SessionEvent,
+} from "./types";
+
+export const isTauri = "__TAURI_INTERNALS__" in window;
+
+const delay = (milliseconds: number) =>
+  new Promise((resolve) => window.setTimeout(resolve, milliseconds));
+
+let mockCloudflaredInstalled =
+  !isTauri &&
+  new URLSearchParams(window.location.search).get("qa") === "cloudflared";
+const mockQuickTunnelAlwaysFails =
+  !isTauri &&
+  new URLSearchParams(window.location.search).get("qaRelay") === "fail";
+let mockQuickTunnelActive = false;
+let mockQuickTunnelRelayChecks = 0;
+let pendingAppUpdate: Update | null = null;
+const MOCK_QUICK_TUNNEL_URL =
+  "wss://gentle-bridge-demo.trycloudflare.com";
+
+export async function checkForAppUpdate(): Promise<AppUpdateInfo> {
+  if (!isTauri) {
+    await delay(420);
+    const mockState = new URLSearchParams(window.location.search).get(
+      "qaUpdate",
+    );
+    if (mockState === "error") {
+      throw new Error("暂时无法连接方桥更新服务，请稍后重试。");
+    }
+    const available = mockState === "available";
+    return {
+      currentVersion: packageMetadata.version,
+      latestVersion: available ? "0.3.1" : packageMetadata.version,
+      available,
+      notes: available
+        ? "改善远程房间稳定性，并修复部分启动器的端口识别问题。"
+        : undefined,
+      publishedAt: available ? "2026-07-30T13:30:00.000Z" : undefined,
+    };
+  }
+
+  if (pendingAppUpdate) {
+    await pendingAppUpdate.close().catch(() => undefined);
+    pendingAppUpdate = null;
+  }
+  const update = await check({ timeout: 15_000 });
+  if (!update) {
+    return {
+      currentVersion: packageMetadata.version,
+      latestVersion: packageMetadata.version,
+      available: false,
+    };
+  }
+  pendingAppUpdate = update;
+  return {
+    currentVersion: update.currentVersion,
+    latestVersion: update.version,
+    available: true,
+    notes: update.body,
+    publishedAt: update.date,
+  };
+}
+
+export async function downloadAndInstallAppUpdate(
+  onProgress: (progress: AppUpdateProgress) => void,
+): Promise<void> {
+  if (!isTauri) {
+    const totalBytes = 5_000_000;
+    for (let step = 1; step <= 5; step += 1) {
+      await delay(180);
+      const downloadedBytes = (totalBytes / 5) * step;
+      onProgress({
+        downloadedBytes,
+        totalBytes,
+        percent: step * 20,
+      });
+    }
+    return;
+  }
+
+  if (!pendingAppUpdate) {
+    throw new Error("更新信息已过期，请重新检查更新。");
+  }
+  let downloadedBytes = 0;
+  let totalBytes: number | undefined;
+  const reportProgress = (event: DownloadEvent) => {
+    if (event.event === "Started") {
+      totalBytes = event.data.contentLength;
+      onProgress({ downloadedBytes, totalBytes, percent: 0 });
+      return;
+    }
+    if (event.event === "Progress") {
+      downloadedBytes += event.data.chunkLength;
+      const percent = totalBytes
+        ? Math.min(100, Math.round((downloadedBytes / totalBytes) * 100))
+        : undefined;
+      onProgress({ downloadedBytes, totalBytes, percent });
+      return;
+    }
+    if (event.event === "Finished") {
+      onProgress({ downloadedBytes: totalBytes || downloadedBytes, totalBytes, percent: 100 });
+    }
+  };
+
+  await pendingAppUpdate.downloadAndInstall(reportProgress, {
+    timeout: 120_000,
+  });
+}
+
+export async function relaunchAfterAppUpdate(): Promise<void> {
+  if (!isTauri) {
+    await delay(250);
+    return;
+  }
+  await relaunch();
+}
+
+export async function discoverWorlds(): Promise<DiscoveryResult> {
+  if (isTauri) {
+    return invoke<DiscoveryResult>("discover_worlds", { timeoutMs: 6000 });
+  }
+
+  await delay(520);
+  const noWorld =
+    new URLSearchParams(window.location.search).get("qaWorld") === "closed";
+  if (noWorld) {
+    return {
+      worlds: [],
+      status: "closed",
+      message:
+        "找到了 Minecraft 日志和上次开放的端口，但该端口目前没有监听。请进入世界后重新“对局域网开放”，再点击重新扫描。",
+    };
+  }
+  return {
+    worlds: [
+      {
+        motd: "1.20.1-Forge（日志自动识别）",
+        host: "127.0.0.1",
+        port: 53021,
+        endpoint: "127.0.0.1:53021",
+        source: "log",
+      },
+    ],
+    status: "found-log",
+    message:
+      "已从 Minecraft latest.log 自动识别正在监听的本地端口，无需依赖局域网广播。",
+  };
+}
+
+export async function checkRelay(relayUrl: string): Promise<RelayHealth> {
+  if (isTauri) {
+    return invoke<RelayHealth>("check_relay", { relayUrl });
+  }
+
+  await delay(240);
+  if (!/^wss?:\/\/[^/\s]+/i.test(relayUrl)) {
+    return {
+      online: false,
+      embedded: false,
+      message: "请输入有效的 ws:// 或 wss:// 中继地址。",
+    };
+  }
+  if (
+    relayUrl === MOCK_QUICK_TUNNEL_URL &&
+    mockQuickTunnelActive &&
+    (mockQuickTunnelAlwaysFails || mockQuickTunnelRelayChecks < 2)
+  ) {
+    mockQuickTunnelRelayChecks += 1;
+    return {
+      online: false,
+      embedded: false,
+      message: "Cloudflare 正在同步新的临时地址。",
+    };
+  }
+  return {
+    online: true,
+    embedded: relayUrl.includes("127.0.0.1") || relayUrl.includes("localhost"),
+    message:
+      relayUrl.startsWith("wss://")
+        ? "公网加密中继可用，远程房间可以创建。"
+        : "内置中继已就绪。",
+  };
+}
+
+export async function getCloudflaredStatus(): Promise<CloudflaredStatus> {
+  if (isTauri) {
+    return invoke<CloudflaredStatus>("cloudflared_status");
+  }
+
+  await delay(260);
+  return {
+    installed: mockCloudflaredInstalled,
+    version: mockCloudflaredInstalled ? "cloudflared version 2026.7.3" : undefined,
+    path: mockCloudflaredInstalled
+      ? "/方桥/应用数据/bin/cloudflared"
+      : undefined,
+    tunnelActive: mockQuickTunnelActive,
+    relayUrl: mockQuickTunnelActive ? MOCK_QUICK_TUNNEL_URL : undefined,
+  };
+}
+
+export async function installCloudflared(
+  acceptedTerms: boolean,
+): Promise<CloudflaredStatus> {
+  if (!acceptedTerms) {
+    throw new Error("请先阅读并勾选同意 Cloudflare 相关条款。");
+  }
+  if (isTauri) {
+    return invoke<CloudflaredStatus>("install_cloudflared", {
+      input: { acceptedTerms },
+    });
+  }
+
+  await delay(1000);
+  mockCloudflaredInstalled = true;
+  return getCloudflaredStatus();
+}
+
+export async function startQuickTunnel(): Promise<QuickTunnelStarted> {
+  if (isTauri) {
+    return invoke<QuickTunnelStarted>("start_quick_tunnel");
+  }
+
+  await delay(850);
+  if (!mockCloudflaredInstalled) {
+    throw new Error("尚未安装 cloudflared。");
+  }
+  mockQuickTunnelActive = true;
+  mockQuickTunnelRelayChecks = 0;
+  return {
+    relayUrl: MOCK_QUICK_TUNNEL_URL,
+    hostname: "gentle-bridge-demo.trycloudflare.com",
+  };
+}
+
+export async function stopQuickTunnel(): Promise<void> {
+  if (isTauri) {
+    await invoke("stop_quick_tunnel");
+    return;
+  }
+  mockQuickTunnelActive = false;
+  await delay(120);
+}
+
+export async function diagnoseMinecraftLogs(): Promise<MinecraftDiagnosis> {
+  if (isTauri) {
+    return invoke<MinecraftDiagnosis>("diagnose_minecraft_logs");
+  }
+
+  await delay(520);
+  return {
+    status: "error",
+    code: "forge-empty-handshake",
+    title: "另一端的 Forge 环境不匹配",
+    summary:
+      "方桥网络和加密隧道已经接通，但朋友没有正确回答房主的 fml:handshake。房主当前环境是 Minecraft 1.20.1 · Forge 47.4.21。",
+    action:
+      "让朋友直接导入房主的完整启动器实例，并确认 Minecraft、Forge、mods、config、defaultconfigs、kubejs/scripts 完全一致；不要只零散补单个模组或依赖。",
+    instanceName: "1.20.1-Forge(机械乐事TaCZ)",
+    environment: "Minecraft 1.20.1 · Forge 47.4.21",
+    evidence: "Received empty payload on channel fml:handshake",
+  };
+}
+
+export async function createRoom(input: {
+  nickname: string;
+  targetPort: number;
+  ttlMinutes: number;
+  relayUrl: string;
+}): Promise<RoomCreated> {
+  if (isTauri) {
+    return invoke<RoomCreated>("create_room", { input });
+  }
+
+  await delay(780);
+  return {
+    code: "BRIDGE-7K4M",
+    shareCode: input.relayUrl.startsWith("wss://")
+      ? `BRIDGE-7K4M@${input.relayUrl}`
+      : "BRIDGE-7K4M@192.168.1.23:8787",
+    shareRelayUrl: input.relayUrl.startsWith("wss://")
+      ? input.relayUrl
+      : "ws://192.168.1.23:8787",
+    relayScope: input.relayUrl.startsWith("wss://") ? "public" : "lan",
+    expiresAt: Date.now() + input.ttlMinutes * 60_000,
+    targetPort: input.targetPort,
+    relayUrl: input.relayUrl,
+  };
+}
+
+export async function joinRoom(input: {
+  nickname: string;
+  code: string;
+  relayUrl: string;
+}): Promise<RoomJoined> {
+  if (isTauri) {
+    return invoke<RoomJoined>("join_room", { input });
+  }
+
+  await delay(1200);
+  const encodedRelay = input.code.includes("@")
+    ? input.code.slice(input.code.indexOf("@") + 1)
+    : "";
+  const inviteRelayUrl = /^wss?:\/\//.test(encodedRelay)
+    ? encodedRelay
+    : `ws://${encodedRelay}`;
+  return {
+    code: input.code.split("@")[0].toUpperCase(),
+    requestId: "demo-request",
+    hostNickname: "Lucky",
+    localPort: 25566,
+    expiresAt: Date.now() + 2 * 60 * 60_000,
+    relayUrl: encodedRelay ? inviteRelayUrl : input.relayUrl,
+    usedInviteRelay: input.code.includes("@"),
+  };
+}
+
+export async function respondJoinRequest(
+  requestId: string,
+  approved: boolean,
+): Promise<void> {
+  if (isTauri) {
+    await invoke("respond_join_request", { requestId, approved });
+    return;
+  }
+  await delay(240);
+}
+
+export async function endSession(): Promise<void> {
+  if (isTauri) {
+    await invoke("end_session");
+    return;
+  }
+  mockQuickTunnelActive = false;
+  await delay(180);
+}
+
+export async function onSessionEvent(
+  callback: (event: SessionEvent) => void,
+): Promise<UnlistenFn> {
+  if (!isTauri) return () => undefined;
+  return listen<SessionEvent>("session-event", ({ payload }) => callback(payload));
+}
+
+export async function onMinecraftDiagnosis(
+  callback: (diagnosis: MinecraftDiagnosis) => void,
+): Promise<UnlistenFn> {
+  if (!isTauri) return () => undefined;
+  return listen<MinecraftDiagnosis>("minecraft-diagnosis", ({ payload }) =>
+    callback(payload),
+  );
+}

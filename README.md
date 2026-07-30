@@ -1,0 +1,223 @@
+# 方桥
+
+方桥是一个面向 Minecraft Java 版的跨平台联机桥接器。它让房主把“对局域网开放”的世界通过加密中继分享给朋友，无需修改路由器端口，也不要求参与者使用相同的桌面操作系统。
+
+当前版本：`v0.3.0 安全同步更新 MVP`
+
+## 已实现
+
+- macOS、Windows、Linux 共用的 React + Tauri 代码库
+- 通过 UDP 局域网广播或 Minecraft `latest.log` 自动发现 Java 版世界端口
+- 对日志识别到的端口进行本机 TCP 验证，避免使用已经关闭的旧端口
+- 未发现时区分“世界已关闭”“尚未对局域网开放”和“未找到日志”
+- 自动发现失败时，可手动填写 Minecraft 显示的局域网端口
+- 带房主中继地址的跨设备连接码、房主手动批准加入
+- X25519 密钥交换、HKDF-SHA256 派生、AES-256-GCM 流量加密
+- WebSocket 加密中继
+- 默认地址为本机时，由桌面应用自动启动内置中继
+- “同一局域网 / 远程联机”模式切换
+- 应用内下载、SHA-256 校验并安装官方 `cloudflared`，无需 Homebrew、管理员权限或修改 PATH
+- 基于 Cloudflare Quick Tunnel 的免费临时公网 `wss://` 地址，无需部署 Durable Objects
+- 等待 Cloudflare 边缘节点真正注册并自动重试公网连接，失败时关闭并清除失效临时地址
+- 将“免费隧道组件已安装”和“公网中继已在线”显示为不同状态
+- 可选的自定义公网 `wss://` 中继
+- 远程连接码自动携带公网中继地址，加入方无需另行配置
+- 本地连接诊断、历史记录和中继地址设置
+- 中继协议自动化测试、Rust 加密/解析单元测试
+- 自动读取最近一次 Minecraft 日志，区分网络故障、版本不一致与 Forge/整合包握手失败
+- 启动后自动检查方桥新版本，并在设置页显示版本、更新说明和下载进度
+- 使用 Tauri Updater + Minisign 公钥验证更新包，验证失败时拒绝安装
+- 更新安装完成后自动重启；房间进行中会阻止更新，避免中断朋友游戏
+
+## 使用流程
+
+### 1. 准备中继
+
+直接使用桌面应用且中继地址为 `ws://127.0.0.1:8787` 时，应用会自动启动内置中继，无需再打开终端。
+
+也可以使用 Node.js 20 或更高版本单独运行开发中继：
+
+```bash
+npm ci
+npm run relay
+```
+
+默认监听 `0.0.0.0:8787`。从 v0.1.2 开始，同一局域网内创建房间时会生成类似
+`ABCD-EFGH@192.168.1.20:8787` 的跨设备连接码，朋友粘贴完整连接码后会自动连接房主的中继，无需修改设置。
+
+跨互联网使用时，切换到“远程联机 → 免费一键隧道”。首次使用时由房主阅读并同意
+Cloudflare 的许可、服务条款和隐私政策，然后点击应用内安装按钮。方桥只把
+`cloudflared` 保存到自己的应用数据目录。创建房间时会自动申请临时公网地址，
+生成的连接码也会自动携带该地址。
+
+### 远程联机：一键免费隧道
+
+房主第一次使用：
+
+1. 选择“远程联机”和“免费一键隧道”。
+2. 打开界面提供的官方许可、服务条款、隐私政策和 Quick Tunnel 说明。
+3. 由本人勾选同意后点击“下载并安装 cloudflared”。
+4. 安装完成后点击“一键创建免费远程房间”。
+5. 把完整邀请码发给朋友。
+
+好友端不需要安装 cloudflared，也不需要 Cloudflare 账号。好友只需使用同版本方桥并
+粘贴完整邀请码。
+
+Quick Tunnel 是 Cloudflare 面向测试/开发场景提供的临时免费服务，没有 SLA，并有
+200 个并发请求等限制。它适合个人临时联机，不适合作为公开、长期在线的游戏服务。
+如果你已有自己的中继，可切换为“自定义中继”并填写 `wss://` 地址。
+
+项目仍保留 `cloud-relay/` 作为可选的高级自建方案，但默认流程不再需要 Durable Objects。
+
+可用环境变量：
+
+```bash
+FANGQIAO_RELAY_HOST=0.0.0.0 FANGQIAO_RELAY_PORT=8787 npm run relay
+```
+
+### 2. 房主创建房间
+
+1. 第一次启动时，允许方桥访问本地网络。
+2. 在 Minecraft Java 版进入单人世界。
+3. 选择“对局域网开放”，记住聊天栏显示的端口。
+4. 打开方桥，等待约 6 秒并选择自动发现的世界；若未发现，手动输入端口。
+5. 确认界面显示“内置中继已就绪”，创建房间并把完整的“跨设备连接码”发给朋友。
+6. 收到加入申请后点击“允许”。
+
+### 3. 朋友加入
+
+1. 双方都升级到 v0.3.0。打开方桥并粘贴完整的跨设备连接码；免费远程码形如 `ABCD-EFGH@wss://随机名称.trycloudflare.com`。
+2. 等待房主批准。
+3. 方桥显示本地地址后，在 Minecraft 的“多人游戏 → 直接连接”中输入该地址，例如 `127.0.0.1:53142`。
+
+所有人必须使用兼容的 Minecraft Java 版本；模组服还需要一致的模组与配置。
+
+如果 Minecraft 显示“从客户端收到未知的自定义数据”，说明方桥链路已经抵达房主世界，但 Forge 拒绝了另一端的握手。返回方桥查看“Minecraft 兼容性检查”；双方应使用同一个完整启动器实例，尤其要同步 Minecraft、Forge、`mods`、`config`、`defaultconfigs` 与 `kubejs/scripts`。
+
+如果朋友仍提示连接失败，请确认两台电脑连接同一个局域网，并在房主系统的防火墙提示中允许方桥接收入站连接（TCP 8787）。v0.1.1 的短邀请码不包含房主地址，不能用于两台电脑直接互联。
+
+## 本地开发
+
+```bash
+npm ci
+npm run tauri -- dev
+```
+
+运行全部现有检查：
+
+```bash
+npm test
+cd src-tauri
+cargo test
+```
+
+构建当前操作系统的桌面安装包：
+
+```bash
+npm run tauri -- build
+```
+
+Windows 与 Linux 安装包需要分别在对应系统上构建。Tauri 的系统依赖也需要按目标平台安装。
+
+### 无 Windows 电脑时自动构建
+
+项目包含 `.github/workflows/windows.yml`。它使用 GitHub 托管的
+`windows-latest` 环境构建 Windows 10/11 x64 的 NSIS 安装包：
+
+- 在 GitHub 的“Actions → 构建 Windows x64”中可手动运行测试构建。
+- 推送与 `package.json` 版本一致的 `v*` 标签时，会自动建立 GitHub Release。
+- 普通手动构建在未配置更新密钥时仍会生成可安装的 `setup.exe`。
+- 标签发布必须配置 `TAURI_SIGNING_PRIVATE_KEY`，并会同时生成 Tauri
+  `.nsis.zip` 更新包及 `.sig` 签名。
+
+首次配置仓库密钥：
+
+1. 打开 GitHub 仓库的“Settings → Secrets and variables → Actions”。
+2. 新建 `TAURI_SIGNING_PRIVATE_KEY`，内容是本机
+   `work/updater/fangqiao-updater.key` 的完整文本。
+3. 当前密钥没有密码，因此无需创建
+   `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`；未来换成有密码的密钥时再添加。
+
+签名私钥只允许放进 GitHub Actions Secret，绝不能提交进 Git。Windows
+`setup.exe` 暂未做商业 Authenticode 代码签名，因此首次运行时 SmartScreen
+仍可能显示“未知发布者”；这与 Tauri 更新包签名是两套不同的签名机制。
+
+## 发布同步更新
+
+v0.2.3 及更早版本没有更新器，因此朋友需要手动安装 v0.3.0 一次。从 v0.3.1
+开始，方桥会在启动后自动检查，并允许在“设置 → 应用更新”中下载安装。
+
+更新清单和签名包由免费的静态 Vercel 项目托管：
+
+```text
+https://fangqiao-updates.vercel.app/latest.json
+```
+
+更新签名私钥位于本机 `work/updater/fangqiao-updater.key`，不会进入源码包或
+Vercel 部署。这个文件一旦丢失，已经安装 v0.3.0 的用户将无法继续验证后续更新，
+因此必须单独离线备份，且绝不能发给朋友。
+
+发布 macOS Apple Silicon 更新：
+
+```bash
+TAURI_SIGNING_PRIVATE_KEY="$PWD/work/updater/fangqiao-updater.key" \
+TAURI_SIGNING_PRIVATE_KEY_PASSWORD="" \
+npm run tauri -- build --bundles app
+
+# 对最终 .app 完成 macOS 签名，重新打包并签名更新归档。
+npm run update:macos-package
+
+npm run update:prepare -- \
+  --target darwin-aarch64 \
+  --artifact "src-tauri/target/release/bundle/macos/方桥.app.tar.gz" \
+  --notes "本次更新说明"
+
+npm run update:deploy
+```
+
+`scripts/prepare-update.mjs` 会把当前平台合并进 `latest.json`。在 Windows 或 Linux
+机器完成构建后，分别使用相应的 Tauri 平台键和签名产物运行同一脚本，即可让三大
+系统共用同一个更新清单。
+
+## 架构
+
+```text
+房主 Minecraft
+      │ 127.0.0.1:局域网端口
+      ▼
+房主方桥 ── AES-256-GCM 密文 ── 中继服务 ── AES-256-GCM 密文 ── 朋友方桥
+                                                                    │
+                                                                    ▼
+                                                        127.0.0.1:临时端口
+                                                                    │
+                                                                    ▼
+                                                            朋友 Minecraft
+```
+
+中继只负责房间信令与密文转发。加入双方通过 X25519 计算共享秘密，再使用房间上下文经 HKDF-SHA256 派生会话密钥。每个数据帧使用独立随机 nonce 和 AES-256-GCM 认证加密。
+
+## MVP 限制
+
+- 当前随附的是 Apple Silicon macOS 开发构建，尚未使用 Apple Developer ID 签名或公证；macOS 对本地网络授权的身份追踪可能不如正式签名稳定。
+- v0.3.0 在线更新源目前只发布了 macOS Apple Silicon 包；Windows、Linux 和 Intel Mac 需要先在对应构建环境产出并上传签名更新包。
+- 免费异地联机依赖 Cloudflare Quick Tunnel，地址是临时的，结束房间或退出方桥后失效。
+- 中继目前保存在内存中，服务重启会结束全部房间。
+- 目前流量都经中继传输，尚未加入 NAT 穿透或 P2P 直连。
+- 房间码约 40 bit 随机性，并有房主批准；正式公网服务还应加入速率限制、滥用防护和可观测性。
+- 不支持基岩版，也不负责跨 Minecraft 协议版本或模组转换。
+- 睡眠、切换网络或系统防火墙可能中断现有会话，MVP 尚未实现自动重连。
+
+## 项目结构
+
+```text
+relay/             本机 WebSocket 中继与协议测试
+cloud-relay/       可选的 Cloudflare Durable Objects 自建中继
+release-server/    免费静态更新清单与签名安装包
+scripts/           更新发布辅助脚本
+src/               React 桌面界面
+src-tauri/src/     Rust 网络、发现、加密与桌面命令
+src-tauri/         Tauri 配置与多平台图标
+assets/            品牌源文件
+```
+
+方桥是独立社区项目，与 Minecraft、Mojang 或 Microsoft 无关联。

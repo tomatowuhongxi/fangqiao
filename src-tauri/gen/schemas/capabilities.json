@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"方桥主窗口所需的最小核心权限","local":true,"windows":["main"],"permissions":["core:event:default","process:allow-restart","updater:default"]}}

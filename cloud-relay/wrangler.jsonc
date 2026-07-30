@@ -1,0 +1,23 @@
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "fangqiao-relay",
+  "main": "src/index.js",
+  "compatibility_date": "2026-07-29",
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "FANGQIAO_RELAY",
+        "class_name": "FangqiaoRelay"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["FangqiaoRelay"]
+    }
+  ],
+  "observability": {
+    "enabled": true
+  }
+}

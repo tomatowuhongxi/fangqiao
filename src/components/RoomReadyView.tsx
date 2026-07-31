@@ -27,6 +27,7 @@ type RoomReadyViewProps = {
   ending: boolean;
   copied: boolean;
   relayState: RelayConnectionState;
+  relayLatencyMs?: number;
   minecraftDiagnosis?: MinecraftDiagnosis;
   analyzingMinecraft: boolean;
   onCopy: () => void;
@@ -51,6 +52,7 @@ export function RoomReadyView({
   ending,
   copied,
   relayState,
+  relayLatencyMs,
   minecraftDiagnosis,
   analyzingMinecraft,
   onCopy,
@@ -140,7 +142,7 @@ export function RoomReadyView({
           </span>
           <span className="participant-status">
             <i />
-            已连接
+            房间在线
           </span>
         </div>
         {connectedGuests.map((guest) => (
@@ -153,7 +155,7 @@ export function RoomReadyView({
             </span>
             <span className="participant-status">
               <i />
-              已连接
+              已获准
             </span>
           </div>
         ))}
@@ -184,6 +186,7 @@ export function RoomReadyView({
         localPort={room.targetPort}
         relayUrl={room.relayUrl}
         relayState={relayState}
+        relayLatencyMs={relayLatencyMs}
       />
     </div>
   );

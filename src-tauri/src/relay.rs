@@ -169,6 +169,15 @@ async fn control_socket(socket: WebSocket, state: RelayState) {
         };
 
         match value["type"].as_str().unwrap_or_default() {
+            "latency_probe" => {
+                send_json(
+                    &tx,
+                    json!({
+                        "type": "latency_probe_ack",
+                        "id": value["id"]
+                    }),
+                );
+            }
             "create_room" => {
                 let mut inner = state.inner.lock().await;
                 let mut code = room_code();

@@ -240,6 +240,14 @@ export class FangqiaoRelay extends DurableObject {
       return;
     }
 
+    if (payload.type === "latency_probe") {
+      sendJson(socket, {
+        type: "latency_probe_ack",
+        id: payload.id,
+      });
+      return;
+    }
+
     if (payload.type === "create_room") {
       if (state.role !== "unassigned") {
         sendJson(socket, { type: "error", message: "当前连接已绑定房间。" });

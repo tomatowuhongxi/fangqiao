@@ -40,6 +40,7 @@ export type RoomJoined = {
 export type RelayHealth = {
   online: boolean;
   embedded: boolean;
+  latencyMs?: number;
   message: string;
 };
 
@@ -101,6 +102,7 @@ export type SessionEvent = {
     | "guest-joined"
     | "guest-left"
     | "join-pending"
+    | "game-connecting"
     | "game-connected"
     | "game-disconnected"
     | "room-expired"

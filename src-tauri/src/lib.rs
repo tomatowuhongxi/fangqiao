@@ -27,14 +27,23 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     process::{Child, Command},
-    sync::{mpsc, watch, Mutex},
+    sync::{mpsc, oneshot, watch, Mutex},
 };
-use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{
+    connect_async_with_config,
+    tungstenite::{protocol::WebSocketConfig, Message},
+    MaybeTlsStream, WebSocketStream,
+};
 use uuid::Uuid;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 type RelaySocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type SharedKeys = Arc<Mutex<HashMap<String, [u8; 32]>>>;
+
+const RELAY_MESSAGE_LIMIT: usize = 2 * 1024 * 1024;
+const CONTROL_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+const STREAM_SETUP_TIMEOUT: Duration = Duration::from_secs(18);
+const STREAM_PAIR_ATTEMPTS: usize = 3;
 
 #[derive(Default)]
 struct AppState {
@@ -121,6 +130,7 @@ struct RoomJoined {
 struct RelayStatus {
     online: bool,
     embedded: bool,
+    latency_ms: Option<u64>,
     message: String,
 }
 
@@ -195,6 +205,110 @@ fn emit_session_event(app: &AppHandle, event: SessionEvent) {
 
 fn emit_minecraft_diagnosis(app: &AppHandle, diagnosis: MinecraftDiagnosis) {
     let _ = app.emit("minecraft-diagnosis", diagnosis);
+}
+
+fn relay_websocket_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .read_buffer_size(64 * 1024)
+        .write_buffer_size(0)
+        .max_write_buffer_size(4 * 1024 * 1024)
+        .max_message_size(Some(RELAY_MESSAGE_LIMIT))
+        .max_frame_size(Some(RELAY_MESSAGE_LIMIT))
+}
+
+async fn connect_relay_socket(url: &str, timeout: Duration) -> Result<RelaySocket, String> {
+    let connection = tokio::time::timeout(
+        timeout,
+        connect_async_with_config(url, Some(relay_websocket_config()), true),
+    )
+    .await
+    .map_err(|_| format!("连接中继超时（{} 秒）。", timeout.as_secs()))?
+    .map_err(|error| format!("连接中继失败：{error}"))?;
+    Ok(connection.0)
+}
+
+async fn measure_relay_latency(socket: &mut RelaySocket) -> Option<u64> {
+    let mut samples = Vec::with_capacity(3);
+    for _ in 0..3 {
+        let probe_id = Uuid::new_v4().simple().to_string();
+        let started = Instant::now();
+        if socket
+            .send(Message::Text(
+                json!({
+                    "type": "latency_probe",
+                    "id": probe_id
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .is_err()
+        {
+            break;
+        }
+
+        let acknowledged = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(message) = socket.next().await {
+                match message {
+                    Ok(Message::Text(text)) => {
+                        let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                            continue;
+                        };
+                        if value["type"] == "latency_probe_ack"
+                            && value["id"].as_str() == Some(probe_id.as_str())
+                        {
+                            return true;
+                        }
+                    }
+                    Ok(Message::Ping(payload)) => {
+                        if socket.send(Message::Pong(payload)).await.is_err() {
+                            return false;
+                        }
+                    }
+                    Ok(Message::Close(_)) | Err(_) => return false,
+                    _ => {}
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+
+        if acknowledged {
+            samples.push(started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
+        } else {
+            break;
+        }
+    }
+
+    if samples.is_empty() {
+        return None;
+    }
+    samples.sort_unstable();
+    Some(samples[samples.len() / 2])
+}
+
+fn relay_latency_message(normalized: &str, embedded: bool, latency_ms: Option<u64>) -> String {
+    let base = if embedded {
+        "内置中继已就绪"
+    } else if normalized.starts_with("wss://") {
+        "公网加密中继可用"
+    } else {
+        "中继服务在线"
+    };
+    let Some(latency_ms) = latency_ms else {
+        return format!("{base}；当前中继不支持小包延迟探测。方桥写缓冲为 0 ms。");
+    };
+    let quality = if latency_ms <= 60 {
+        "优秀"
+    } else if latency_ms <= 120 {
+        "良好"
+    } else if latency_ms <= 200 {
+        "偏高"
+    } else {
+        "很高"
+    };
+    format!("{base}；实测小包往返 {latency_ms} ms（{quality}），方桥写缓冲为 0 ms。")
 }
 
 fn relay_endpoint(base: &str, path: &str) -> Result<String, String> {
@@ -1324,34 +1438,27 @@ async fn check_relay(relay_url: String) -> RelayStatus {
         return RelayStatus {
             online: false,
             embedded,
+            latency_ms: None,
             message: "中继地址必须以 ws:// 或 wss:// 开头。".to_string(),
         };
     };
 
-    match tokio::time::timeout(Duration::from_secs(3), connect_async(&control_url)).await {
-        Ok(Ok((mut socket, _))) => {
+    match connect_relay_socket(&control_url, Duration::from_secs(3)).await {
+        Ok(mut socket) => {
+            let latency_ms = measure_relay_latency(&mut socket).await;
             let _ = socket.close(None).await;
             RelayStatus {
                 online: true,
                 embedded,
-                message: if embedded {
-                    "内置中继已就绪。".to_string()
-                } else if normalized.starts_with("wss://") {
-                    "公网加密中继可用，远程房间可以创建。".to_string()
-                } else {
-                    "中继服务在线。".to_string()
-                },
+                latency_ms,
+                message: relay_latency_message(normalized, embedded, latency_ms),
             }
         }
-        Ok(Err(error)) => RelayStatus {
+        Err(error) => RelayStatus {
             online: false,
             embedded,
-            message: format!("无法连接中继：{error}"),
-        },
-        Err(_) => RelayStatus {
-            online: false,
-            embedded,
-            message: "连接中继超时。".to_string(),
+            latency_ms: None,
+            message: error,
         },
     }
 }
@@ -1370,7 +1477,7 @@ async fn create_room(
     let secret_bytes = random_secret()?;
     let public_key = public_key_base64(secret_bytes);
     let control_url = relay_endpoint(&input.relay_url, "/control")?;
-    let (mut socket, _) = connect_async(&control_url)
+    let mut socket = connect_relay_socket(&control_url, Duration::from_secs(8))
         .await
         .map_err(|error| format!("无法连接中继服务：{error}"))?;
 
@@ -1449,9 +1556,10 @@ async fn run_host_control(
 ) {
     let (mut writer, mut reader) = socket.split();
     let mut pending_public_keys: HashMap<String, String> = HashMap::new();
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(20));
+    let mut heartbeat = tokio::time::interval(CONTROL_HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     heartbeat.tick().await;
+    let mut report_disconnect = true;
 
     loop {
         tokio::select! {
@@ -1461,6 +1569,7 @@ async fn run_host_control(
                 }
             }
             _ = cancel.changed() => {
+                report_disconnect = false;
                 let _ = writer.send(Message::Text(json!({"type":"leave_room"}).to_string().into())).await;
                 let _ = writer.close().await;
                 break;
@@ -1495,6 +1604,7 @@ async fn run_host_control(
                         let _ = writer.send(Message::Text(payload.to_string().into())).await;
                     }
                     ControlCommand::Leave => {
+                        report_disconnect = false;
                         let _ = writer.send(Message::Text(json!({"type":"leave_room"}).to_string().into())).await;
                         let _ = writer.close().await;
                         break;
@@ -1580,6 +1690,7 @@ async fn run_host_control(
                                     message: Some("房间已经过期。".into()),
                                     connection_id: None,
                                 });
+                                report_disconnect = false;
                                 break;
                             }
                             "error" => {
@@ -1601,16 +1712,20 @@ async fn run_host_control(
         }
     }
 
-    emit_session_event(
-        &app,
-        SessionEvent {
-            kind: "session-ended".into(),
-            request_id: None,
-            nickname: None,
-            message: Some("与中继服务的连接已结束。".into()),
-            connection_id: None,
-        },
-    );
+    if report_disconnect {
+        emit_session_event(
+            &app,
+            SessionEvent {
+                kind: "session-ended".into(),
+                request_id: None,
+                nickname: None,
+                message: Some(
+                    "房间控制通道已断开。请重新创建房间，避免 Minecraft 一直等待到超时。".into(),
+                ),
+                connection_id: None,
+            },
+        );
+    }
 }
 
 async fn run_host_stream(
@@ -1624,7 +1739,19 @@ async fn run_host_stream(
     let tcp = TcpStream::connect(("127.0.0.1", target_port))
         .await
         .map_err(|error| format!("无法连接本地世界 127.0.0.1:{target_port}：{error}"))?;
-    run_encrypted_stream(relay_url, code, request_id, connection_id, "host", tcp, key).await
+    tcp.set_nodelay(true)
+        .map_err(|error| format!("无法启用本地世界低延迟模式：{error}"))?;
+    run_encrypted_stream(
+        relay_url,
+        code,
+        request_id,
+        connection_id,
+        "host",
+        tcp,
+        key,
+        None,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1659,7 +1786,7 @@ async fn join_room(
     let secret_bytes = random_secret()?;
     let public_key = public_key_base64(secret_bytes);
     let control_url = relay_endpoint(&effective_relay_url, "/control")?;
-    let (mut socket, _) = connect_async(&control_url)
+    let mut socket = connect_relay_socket(&control_url, Duration::from_secs(8))
         .await
         .map_err(|error| {
             if used_invite_relay {
@@ -1784,9 +1911,10 @@ async fn run_guest_control(
     mut cancel: watch::Receiver<bool>,
 ) {
     let (mut writer, mut reader) = socket.split();
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(20));
+    let mut heartbeat = tokio::time::interval(CONTROL_HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     heartbeat.tick().await;
+    let mut report_disconnect = true;
     loop {
         tokio::select! {
             _ = heartbeat.tick() => {
@@ -1795,12 +1923,14 @@ async fn run_guest_control(
                 }
             }
             _ = cancel.changed() => {
+                report_disconnect = false;
                 let _ = writer.send(Message::Text(json!({"type":"leave_room"}).to_string().into())).await;
                 let _ = writer.close().await;
                 break;
             }
             Some(command) = commands.recv() => {
                 if matches!(command, ControlCommand::Leave) {
+                    report_disconnect = false;
                     let _ = writer.send(Message::Text(json!({"type":"leave_room"}).to_string().into())).await;
                     let _ = writer.close().await;
                     break;
@@ -1818,6 +1948,7 @@ async fn run_guest_control(
                                     message: value["reason"].as_str().map(str::to_string),
                                     connection_id: None,
                                 });
+                                report_disconnect = false;
                                 break;
                             }
                         }
@@ -1827,6 +1958,19 @@ async fn run_guest_control(
                 }
             }
         }
+    }
+
+    if report_disconnect {
+        emit_session_event(
+            &app,
+            SessionEvent {
+                kind: "session-ended".into(),
+                request_id: None,
+                nickname: None,
+                message: Some("与房主的控制通道已断开。请重新加入房间后再连接 Minecraft。".into()),
+                connection_id: None,
+            },
+        );
     }
 }
 
@@ -1845,6 +1989,15 @@ async fn run_guest_listener(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((tcp, _)) => {
+                        if let Err(error) = tcp.set_nodelay(true) {
+                            emit_session_event(&app, SessionEvent {
+                                kind: "error".into(),
+                                request_id: Some(request_id.clone()),
+                                nickname: None,
+                                message: Some(format!("无法启用本地连接低延迟模式：{error}")),
+                                connection_id: None,
+                            });
+                        }
                         let connection_id = Uuid::new_v4().to_string();
                         let app_for_stream = app.clone();
                         let relay_for_stream = relay_url.clone();
@@ -1852,14 +2005,17 @@ async fn run_guest_listener(
                         let request_for_stream = request_id.clone();
                         tokio::spawn(async move {
                             emit_session_event(&app_for_stream, SessionEvent {
-                                kind: "game-connected".into(),
+                                kind: "game-connecting".into(),
                                 request_id: Some(request_for_stream.clone()),
                                 nickname: None,
-                                message: Some("Minecraft 已连接到本地桥接端口。".into()),
+                                message: Some(
+                                    "Minecraft 已连接本地端口，正在配对远端数据流。".into(),
+                                ),
                                 connection_id: Some(connection_id.clone()),
                             });
                             let log_snapshot = minecraft_log_snapshot();
-                            let result = run_encrypted_stream(
+                            let (ready_tx, mut ready_rx) = oneshot::channel();
+                            let stream = run_encrypted_stream(
                                 &relay_for_stream,
                                 &code_for_stream,
                                 &request_for_stream,
@@ -1867,7 +2023,26 @@ async fn run_guest_listener(
                                 "guest",
                                 tcp,
                                 key,
-                            ).await;
+                                Some(ready_tx),
+                            );
+                            tokio::pin!(stream);
+                            let result = tokio::select! {
+                                ready = &mut ready_rx => {
+                                    if ready.is_ok() {
+                                        emit_session_event(&app_for_stream, SessionEvent {
+                                            kind: "game-connected".into(),
+                                            request_id: Some(request_for_stream.clone()),
+                                            nickname: None,
+                                            message: Some(
+                                                "Minecraft 双向数据流已配对并开始转发。".into(),
+                                            ),
+                                            connection_id: Some(connection_id.clone()),
+                                        });
+                                    }
+                                    stream.await
+                                }
+                                result = &mut stream => result,
+                            };
                             emit_session_event(&app_for_stream, SessionEvent {
                                 kind: "game-disconnected".into(),
                                 request_id: Some(request_for_stream.clone()),
@@ -1883,10 +2058,10 @@ async fn run_guest_listener(
                             if let Err(message) = result {
                                 emit_session_event(&app_for_stream, SessionEvent {
                                     kind: "error".into(),
-                                    request_id: Some(request_for_stream),
+                                    request_id: Some(request_for_stream.clone()),
                                     nickname: None,
                                     message: Some(message),
-                                    connection_id: Some(connection_id),
+                                    connection_id: Some(connection_id.clone()),
                                 });
                             }
                         });
@@ -1907,6 +2082,91 @@ async fn run_guest_listener(
     }
 }
 
+async fn open_paired_relay_stream(
+    relay_url: &str,
+    code: &str,
+    request_id: &str,
+    connection_id: &str,
+    role: &str,
+) -> Result<RelaySocket, String> {
+    let stream_url = relay_endpoint(relay_url, "/stream")?;
+    let deadline = Instant::now() + STREAM_SETUP_TIMEOUT;
+    let mut last_error = "中继没有响应。".to_string();
+    let mut attempts = 0;
+
+    for attempt in 1..=STREAM_PAIR_ATTEMPTS {
+        attempts = attempt;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+
+        let connect_timeout = remaining.min(Duration::from_secs(5));
+        let mut websocket = match connect_relay_socket(&stream_url, connect_timeout).await {
+            Ok(socket) => socket,
+            Err(error) => {
+                last_error = error;
+                if attempt < STREAM_PAIR_ATTEMPTS {
+                    tokio::time::sleep(Duration::from_millis(250 * attempt as u64)).await;
+                }
+                continue;
+            }
+        };
+
+        let handshake = json!({
+            "type": "open_stream",
+            "role": role,
+            "code": code,
+            "requestId": request_id,
+            "connectionId": connection_id,
+        });
+        if let Err(error) = send_json(&mut websocket, handshake).await {
+            last_error = error;
+            let _ = websocket.close(None).await;
+            continue;
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let pair_timeout = remaining.min(Duration::from_secs(7));
+        if pair_timeout.is_zero() {
+            let _ = websocket.close(None).await;
+            break;
+        }
+
+        match tokio::time::timeout(pair_timeout, next_json(&mut websocket)).await {
+            Ok(Ok(ready)) if ready["type"] == "stream_ready" => return Ok(websocket),
+            Ok(Ok(ready)) => {
+                last_error = ready["message"]
+                    .as_str()
+                    .unwrap_or("中继没有正确配对数据流。")
+                    .to_string();
+            }
+            Ok(Err(error)) => {
+                last_error = error;
+            }
+            Err(_) => {
+                last_error = format!("第 {attempt} 次等待数据流配对超时。");
+            }
+        }
+        let _ = websocket.close(None).await;
+
+        if last_error.contains("未授权")
+            || last_error.contains("房间已经")
+            || last_error.contains("找不到这个房间")
+        {
+            break;
+        }
+        if attempt < STREAM_PAIR_ATTEMPTS {
+            tokio::time::sleep(Duration::from_millis(250 * attempt as u64)).await;
+        }
+    }
+
+    Err(format!(
+        "无法建立 Minecraft 数据流，已在 {} 秒内自动尝试 {attempts} 次：{last_error}",
+        STREAM_SETUP_TIMEOUT.as_secs()
+    ))
+}
+
 async fn run_encrypted_stream(
     relay_url: &str,
     code: &str,
@@ -1915,34 +2175,20 @@ async fn run_encrypted_stream(
     role: &str,
     tcp: TcpStream,
     key: [u8; 32],
+    mut ready_tx: Option<oneshot::Sender<()>>,
 ) -> Result<(), String> {
-    let stream_url = relay_endpoint(relay_url, "/stream")?;
-    let (mut websocket, _) = connect_async(&stream_url)
-        .await
-        .map_err(|error| format!("无法打开中继数据流：{error}"))?;
-    send_json(
-        &mut websocket,
-        json!({
-            "type": "open_stream",
-            "role": role,
-            "code": code,
-            "requestId": request_id,
-            "connectionId": connection_id,
-        }),
-    )
-    .await?;
-
-    let ready = tokio::time::timeout(Duration::from_secs(15), next_json(&mut websocket))
-        .await
-        .map_err(|_| "等待数据流配对超时。".to_string())??;
-    if ready["type"] != "stream_ready" {
-        return Err("中继没有正确配对数据流。".to_string());
+    tcp.set_nodelay(true)
+        .map_err(|error| format!("无法启用 Minecraft TCP 低延迟模式：{error}"))?;
+    let websocket =
+        open_paired_relay_stream(relay_url, code, request_id, connection_id, role).await?;
+    if let Some(sender) = ready_tx.take() {
+        let _ = sender.send(());
     }
 
     let (mut tcp_read, mut tcp_write) = tcp.into_split();
     let (mut ws_write, mut ws_read) = websocket.split();
     let mut buffer = vec![0_u8; 64 * 1024];
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(20));
+    let mut heartbeat = tokio::time::interval(CONTROL_HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     heartbeat.tick().await;
 
@@ -1956,7 +2202,7 @@ async fn run_encrypted_stream(
                 let length = read.map_err(|error| format!("读取本地连接失败：{error}"))?;
                 if length == 0 {
                     let _ = ws_write.close().await;
-                    break;
+                    return Ok(());
                 }
                 let frame = encrypt_frame(&key, &buffer[..length])?;
                 ws_write.send(Message::Binary(frame.into())).await
@@ -1969,13 +2215,32 @@ async fn run_encrypted_stream(
                         tcp_write.write_all(&plaintext).await
                             .map_err(|error| format!("写入本地连接失败：{error}"))?;
                     }
-                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                    _ => {}
+                    Some(Ok(Message::Ping(data))) => {
+                        ws_write.send(Message::Pong(data)).await
+                            .map_err(|error| format!("回复中继保活消息失败：{error}"))?;
+                    }
+                    Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Close(frame))) => {
+                        let reason = frame
+                            .map(|value| value.reason.to_string())
+                            .filter(|value| !value.is_empty())
+                            .unwrap_or_else(|| "对端已断开".to_string());
+                        return Err(format!("Minecraft 数据流已关闭：{reason}"));
+                    }
+                    Some(Ok(Message::Text(text))) => {
+                        return Err(format!("中继返回了意外的数据流消息：{text}"));
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => {
+                        return Err(format!("Minecraft 数据流连接错误：{error}"));
+                    }
+                    None => {
+                        return Err("Minecraft 数据流意外结束。".to_string());
+                    }
                 }
             }
         }
     }
-    Ok(())
 }
 
 async fn end_current_session(state: &State<'_, AppState>) {
@@ -2170,6 +2435,178 @@ mod tests {
             restored.extend_from_slice(&decrypt_frame(&key, &encrypted).unwrap());
         }
         assert_eq!(restored, payload);
+    }
+
+    #[test]
+    fn relay_client_uses_eager_low_latency_writes() {
+        let config = relay_websocket_config();
+        assert_eq!(config.write_buffer_size, 0);
+        assert_eq!(config.max_message_size, Some(RELAY_MESSAGE_LIMIT));
+        assert_eq!(config.max_frame_size, Some(RELAY_MESSAGE_LIMIT));
+    }
+
+    async fn connected_tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (client, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
+        (client.unwrap(), accepted.unwrap().0)
+    }
+
+    #[tokio::test]
+    async fn relay_health_reports_small_packet_round_trip() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let relay_task = tokio::spawn(relay::serve(listener));
+
+        let status = check_relay(format!("ws://127.0.0.1:{port}")).await;
+        assert!(status.online);
+        assert!(status.latency_ms.is_some());
+        assert!(status.message.contains("实测小包往返"));
+        assert!(status.message.contains("写缓冲为 0 ms"));
+
+        relay_task.abort();
+    }
+
+    #[tokio::test]
+    async fn encrypted_bridge_forwards_bidirectional_game_traffic() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let relay_task = tokio::spawn(relay::serve(listener));
+        let relay_url = format!("ws://127.0.0.1:{port}");
+        let control_url = format!("{relay_url}/control");
+
+        let mut host = connect_relay_socket(&control_url, Duration::from_secs(2))
+            .await
+            .unwrap();
+        send_json(
+            &mut host,
+            json!({
+                "type": "create_room",
+                "nickname": "房主",
+                "hostPublicKey": "host-key",
+                "ttlMinutes": 60
+            }),
+        )
+        .await
+        .unwrap();
+        let created = next_json(&mut host).await.unwrap();
+        let code = created["code"].as_str().unwrap().to_string();
+
+        let mut guest = connect_relay_socket(&control_url, Duration::from_secs(2))
+            .await
+            .unwrap();
+        send_json(
+            &mut guest,
+            json!({
+                "type": "join_room",
+                "code": code,
+                "nickname": "好友",
+                "clientPublicKey": "guest-key"
+            }),
+        )
+        .await
+        .unwrap();
+        let pending = next_json(&mut guest).await.unwrap();
+        let requested = next_json(&mut host).await.unwrap();
+        let request_id = requested["requestId"].as_str().unwrap().to_string();
+        assert_eq!(pending["requestId"], request_id);
+
+        send_json(
+            &mut host,
+            json!({
+                "type": "join_decision",
+                "requestId": request_id,
+                "approved": true
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            next_json(&mut guest).await.unwrap()["type"],
+            "join_approved"
+        );
+        assert_eq!(next_json(&mut host).await.unwrap()["type"], "guest_joined");
+
+        let (mut guest_minecraft, guest_bridge) = connected_tcp_pair().await;
+        let (host_bridge, mut host_minecraft) = connected_tcp_pair().await;
+        let key = [91_u8; 32];
+        let connection_id = "bridge-round-trip".to_string();
+        let (guest_ready_tx, guest_ready_rx) = oneshot::channel();
+
+        let guest_relay = relay_url.clone();
+        let guest_code = code.clone();
+        let guest_request = request_id.clone();
+        let guest_connection = connection_id.clone();
+        let guest_task = tokio::spawn(async move {
+            run_encrypted_stream(
+                &guest_relay,
+                &guest_code,
+                &guest_request,
+                &guest_connection,
+                "guest",
+                guest_bridge,
+                key,
+                Some(guest_ready_tx),
+            )
+            .await
+        });
+
+        let stream_requested = tokio::time::timeout(Duration::from_secs(3), next_json(&mut host))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stream_requested["type"], "stream_requested");
+
+        let host_relay = relay_url.clone();
+        let host_code = code.clone();
+        let host_request = request_id.clone();
+        let host_connection = connection_id.clone();
+        let host_task = tokio::spawn(async move {
+            run_encrypted_stream(
+                &host_relay,
+                &host_code,
+                &host_request,
+                &host_connection,
+                "host",
+                host_bridge,
+                key,
+                None,
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), guest_ready_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let client_payload = b"minecraft-login-packet";
+        guest_minecraft.write_all(client_payload).await.unwrap();
+        let mut received_by_host = vec![0_u8; client_payload.len()];
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            host_minecraft.read_exact(&mut received_by_host),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(received_by_host, client_payload);
+
+        let server_payload = b"forge-handshake-response";
+        host_minecraft.write_all(server_payload).await.unwrap();
+        let mut received_by_guest = vec![0_u8; server_payload.len()];
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            guest_minecraft.read_exact(&mut received_by_guest),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(received_by_guest, server_payload);
+
+        guest_task.abort();
+        host_task.abort();
+        relay_task.abort();
     }
 
     #[test]

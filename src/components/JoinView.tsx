@@ -16,6 +16,7 @@ type JoinViewProps = {
   waiting: boolean;
   relayState: RelayConnectionState;
   relayMessage: string;
+  relayLatencyMs?: number;
   embeddedRelay: boolean;
   onNicknameChange: (value: string) => void;
   onCodeChange: (value: string) => void;
@@ -32,6 +33,7 @@ export function JoinView({
   waiting,
   relayState,
   relayMessage,
+  relayLatencyMs,
   embeddedRelay,
   onNicknameChange,
   onCodeChange,
@@ -110,7 +112,11 @@ export function JoinView({
         密钥只在双方设备间协商，中继节点无法读取游戏内容。
       </div>
 
-      <Diagnostics relayUrl={relayUrl} relayState={relayState} />
+      <Diagnostics
+        relayUrl={relayUrl}
+        relayState={relayState}
+        relayLatencyMs={relayLatencyMs}
+      />
     </div>
   );
 }

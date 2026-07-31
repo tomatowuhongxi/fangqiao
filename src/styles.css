@@ -1612,6 +1612,16 @@ button:disabled {
   background: var(--green);
 }
 
+.game-wait--connecting {
+  border-color: #94b9cb;
+  background: #f5fbfe;
+}
+
+.game-wait--connecting > span {
+  color: white;
+  background: #3d829f;
+}
+
 .game-wait--error {
   border-color: #e4b4a9;
   background: #fff8f6;
@@ -1631,6 +1641,38 @@ button:disabled {
   color: var(--muted);
   font-size: 12px;
   line-height: 1.5;
+}
+
+.latency-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  margin-top: 14px;
+  padding: 13px 15px;
+  border: 1px solid #dfc891;
+  border-radius: 10px;
+  color: #705a26;
+  background: #fffaf0;
+}
+
+.latency-notice > svg {
+  flex: none;
+  margin-top: 1px;
+}
+
+.latency-notice span {
+  display: grid;
+  gap: 4px;
+}
+
+.latency-notice strong {
+  font-size: 13px;
+}
+
+.latency-notice small {
+  color: #786943;
+  font-size: 12px;
+  line-height: 1.55;
 }
 
 .minecraft-diagnosis {
@@ -2076,6 +2118,95 @@ button:disabled {
   line-height: 1.6;
 }
 
+.update-prompt {
+  position: sticky;
+  z-index: 12;
+  top: 12px;
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  max-width: 980px;
+  margin: -22px 0 24px;
+  padding: 13px 14px;
+  border: 1px solid #80c8ad;
+  border-radius: 10px;
+  color: #164b39;
+  background: rgb(240 251 247 / 97%);
+  box-shadow: 0 10px 28px rgb(13 94 65 / 13%);
+  backdrop-filter: blur(10px);
+}
+
+.update-prompt__icon {
+  display: grid;
+  width: 38px;
+  height: 38px;
+  flex: none;
+  place-items: center;
+  border-radius: 9px;
+  color: white;
+  background: var(--green);
+}
+
+.update-prompt__copy {
+  min-width: 0;
+  flex: 1;
+}
+
+.update-prompt__copy strong {
+  display: block;
+  font-size: 13px;
+}
+
+.update-prompt__copy p {
+  display: -webkit-box;
+  overflow: hidden;
+  margin: 4px 0 0;
+  color: #557168;
+  font-size: 10px;
+  line-height: 1.45;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.update-prompt__actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+}
+
+.update-prompt__actions button {
+  display: flex;
+  height: 36px;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 0 12px;
+  border-radius: 7px;
+  font-size: 11px;
+  font-weight: 730;
+  cursor: pointer;
+}
+
+.update-prompt__install {
+  border: 1px solid var(--green);
+  color: white;
+  background: var(--green);
+}
+
+.update-prompt__install:disabled {
+  color: #6e7f79;
+  border-color: #b9c8c2;
+  background: #e1e9e6;
+  cursor: not-allowed;
+}
+
+.update-prompt__details {
+  border: 1px solid #aac7bc;
+  color: #285c49;
+  background: white;
+}
+
 .toast {
   position: fixed;
   z-index: 20;
@@ -2294,6 +2425,25 @@ button:disabled {
 
   .workspace {
     padding: 30px 18px;
+  }
+
+  .update-prompt {
+    top: 8px;
+    flex-wrap: wrap;
+    margin-top: -16px;
+  }
+
+  .update-prompt__copy {
+    width: calc(100% - 52px);
+    flex: none;
+  }
+
+  .update-prompt__actions {
+    width: 100%;
+  }
+
+  .update-prompt__actions button {
+    flex: 1;
   }
 
   .screen-heading h1,

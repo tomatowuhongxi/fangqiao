@@ -109,20 +109,12 @@ jobs:
           Copy-Item $installer.FullName $installerTarget
 
           if ($env:SIGNED -eq "true") {
-            $update = Get-ChildItem $bundle -File -Filter "*.nsis.zip" |
-              Select-Object -First 1
-            if (-not $update) {
-              throw "签名构建没有生成 .nsis.zip 更新包。"
-            }
-            $signature = Get-Item "$($update.FullName).sig" -ErrorAction Stop
-            Copy-Item $update.FullName (
-              Join-Path $output (
-                "Fangqiao_{0}_windows_x64.nsis.zip" -f $env:VERSION
-              )
-            )
+            # Tauri v2 的 NSIS updater 直接使用 setup.exe，并在旁边生成
+            # setup.exe.sig；不再生成旧版流程中的 .nsis.zip。
+            $signature = Get-Item "$($installer.FullName).sig" -ErrorAction Stop
             Copy-Item $signature.FullName (
               Join-Path $output (
-                "Fangqiao_{0}_windows_x64.nsis.zip.sig" -f $env:VERSION
+                "Fangqiao_{0}_windows_x64-setup.exe.sig" -f $env:VERSION
               )
             )
           }

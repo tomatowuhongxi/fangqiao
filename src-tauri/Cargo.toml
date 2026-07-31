@@ -1,6 +1,6 @@
 [package]
 name = "fangqiao"
-version = "0.3.3"
+version = "0.4.0"
 description = "跨平台 Java 版联机桥接器"
 authors = ["Fangqiao Contributors"]
 edition = "2021"
@@ -21,6 +21,7 @@ flate2 = "1"
 getrandom = "0.3"
 hkdf = "0.12"
 if-addrs = "0.14"
+iroh = "1.0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

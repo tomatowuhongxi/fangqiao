@@ -75,7 +75,7 @@ export function Diagnostics({
             <LockKeyhole size={19} />
             <span>
               <small>端到端加密</small>
-              <strong>已启用 · AES-256-GCM</strong>
+              <strong>QUIC TLS 1.3 · AES 中继回退</strong>
             </span>
           </div>
         </div>

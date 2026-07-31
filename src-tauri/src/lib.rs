@@ -1,3 +1,4 @@
+mod p2p;
 mod relay;
 
 use aes_gcm::{
@@ -8,6 +9,7 @@ use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
 use flate2::read::GzDecoder;
 use futures_util::{SinkExt, StreamExt};
 use hkdf::Hkdf;
+use iroh::{Endpoint, EndpointId};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -39,6 +41,7 @@ use x25519_dalek::{PublicKey, StaticSecret};
 
 type RelaySocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type SharedKeys = Arc<Mutex<HashMap<String, [u8; 32]>>>;
+type P2pAuthorizations = Arc<Mutex<HashMap<EndpointId, String>>>;
 
 const RELAY_MESSAGE_LIMIT: usize = 2 * 1024 * 1024;
 const CONTROL_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
@@ -109,6 +112,7 @@ struct RoomCreated {
     expires_at: u64,
     target_port: u16,
     relay_url: String,
+    p2p_available: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -129,6 +133,41 @@ struct RoomJoined {
     expires_at: u64,
     relay_url: String,
     used_invite_relay: bool,
+    p2p_available: bool,
+}
+
+#[derive(Debug)]
+enum StreamReady {
+    P2p { direct: bool, rtt_ms: Option<u64> },
+    WebSocket,
+}
+
+impl StreamReady {
+    fn message(&self, setup_ms: u128) -> String {
+        match self {
+            Self::P2p {
+                direct: true,
+                rtt_ms,
+            } => format!(
+                "已在 {setup_ms} ms 内建立 UDP/QUIC 点对点直连{}；区块数据不再绕行 Cloudflare。",
+                rtt_ms
+                    .map(|value| format!("，当前往返延迟约 {value} ms"))
+                    .unwrap_or_default()
+            ),
+            Self::P2p {
+                direct: false,
+                rtt_ms,
+            } => format!(
+                "已在 {setup_ms} ms 内建立 UDP/QUIC 通道，但当前仍经免费 QUIC 中继{}；方桥会继续尝试切换直连。",
+                rtt_ms
+                    .map(|value| format!("，当前往返延迟约 {value} ms"))
+                    .unwrap_or_default()
+            ),
+            Self::WebSocket => format!(
+                "点对点连接不可用，已在 {setup_ms} ms 内自动回退到加密 WebSocket 中继。"
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1512,6 +1551,25 @@ async fn create_room(
     end_current_session(&state).await;
     let secret_bytes = random_secret()?;
     let public_key = public_key_base64(secret_bytes);
+    let p2p_endpoint = match p2p::create_endpoint().await {
+        Ok(endpoint) => Some(endpoint),
+        Err(message) => {
+            emit_session_event(
+                &app,
+                SessionEvent {
+                    kind: "transport-fallback".into(),
+                    request_id: None,
+                    nickname: None,
+                    message: Some(format!("{message} 房间仍可使用 WebSocket 中继。")),
+                    connection_id: None,
+                },
+            );
+            None
+        }
+    };
+    let host_p2p_addr = p2p_endpoint
+        .as_ref()
+        .and_then(|endpoint| p2p::endpoint_addr_json(endpoint).ok());
     let host_relay_url = host_relay_target(&input.relay_url, input.host_relay_url.as_deref())?;
     let control_url = relay_endpoint(&host_relay_url, "/control")?;
     let mut socket = connect_relay_socket(&control_url, Duration::from_secs(8))
@@ -1524,6 +1582,7 @@ async fn create_room(
             "type": "create_room",
             "nickname": input.nickname,
             "hostPublicKey": public_key,
+            "hostP2pAddr": host_p2p_addr,
             "ttlMinutes": input.ttl_minutes,
         }),
     )
@@ -1549,8 +1608,20 @@ async fn create_room(
     let (share_relay_url, relay_scope) = share_target(&input.relay_url, preferred_lan_ipv4());
     let share_code = format_share_code(&code, &share_relay_url);
     let keys: SharedKeys = Arc::new(Mutex::new(HashMap::new()));
+    let p2p_authorizations: P2pAuthorizations = Arc::new(Mutex::new(HashMap::new()));
     let (command_tx, command_rx) = mpsc::unbounded_channel();
     let (cancel_tx, cancel_rx) = watch::channel(false);
+
+    if let Some(endpoint) = p2p_endpoint.clone() {
+        tokio::spawn(run_host_p2p_listener(
+            app.clone(),
+            endpoint,
+            cancel_rx.clone(),
+            code.clone(),
+            input.target_port,
+            p2p_authorizations.clone(),
+        ));
+    }
 
     tokio::spawn(run_host_control(
         app,
@@ -1562,6 +1633,7 @@ async fn create_room(
         input.target_port,
         secret_bytes,
         keys,
+        p2p_authorizations,
     ));
 
     *state.session.lock().await = Some(SessionHandle {
@@ -1578,6 +1650,7 @@ async fn create_room(
         expires_at,
         target_port: input.target_port,
         relay_url: input.relay_url,
+        p2p_available: p2p_endpoint.is_some() && host_p2p_addr.is_some(),
     })
 }
 
@@ -1591,9 +1664,11 @@ async fn run_host_control(
     target_port: u16,
     secret_bytes: [u8; 32],
     keys: SharedKeys,
+    p2p_authorizations: P2pAuthorizations,
 ) {
     let (mut writer, mut reader) = socket.split();
     let mut pending_public_keys: HashMap<String, String> = HashMap::new();
+    let mut pending_p2p_ids: HashMap<String, EndpointId> = HashMap::new();
     let mut heartbeat = tokio::time::interval(CONTROL_HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     heartbeat.tick().await;
@@ -1633,6 +1708,14 @@ async fn run_host_control(
                                     }
                                 }
                             }
+                            if let Some(peer_id) = pending_p2p_ids.get(&request_id).copied() {
+                                p2p_authorizations
+                                    .lock()
+                                    .await
+                                    .insert(peer_id, request_id.clone());
+                            }
+                        } else if let Some(peer_id) = pending_p2p_ids.remove(&request_id) {
+                            p2p_authorizations.lock().await.remove(&peer_id);
                         }
                         let payload = json!({
                             "type": "join_decision",
@@ -1660,6 +1743,11 @@ async fn run_host_control(
                                 let nickname = value["nickname"].as_str().unwrap_or("好友").to_string();
                                 let public_key = value["clientPublicKey"].as_str().unwrap_or_default().to_string();
                                 pending_public_keys.insert(request_id.clone(), public_key);
+                                if let Some(peer_addr) = value["clientP2pAddr"].as_str() {
+                                    if let Ok(peer_addr) = p2p::parse_endpoint_addr(peer_addr) {
+                                        pending_p2p_ids.insert(request_id.clone(), peer_addr.id);
+                                    }
+                                }
                                 emit_session_event(&app, SessionEvent {
                                     kind: "join-request".into(),
                                     request_id: Some(request_id),
@@ -1678,6 +1766,17 @@ async fn run_host_control(
                                 });
                             }
                             "guest_left" => {
+                                if let Some(request_id) = value["requestId"].as_str() {
+                                    pending_public_keys.remove(request_id);
+                                    if let Some(peer_id) = pending_p2p_ids.remove(request_id) {
+                                        p2p_authorizations.lock().await.remove(&peer_id);
+                                    } else {
+                                        p2p_authorizations
+                                            .lock()
+                                            .await
+                                            .retain(|_, authorized_request| authorized_request != request_id);
+                                    }
+                                }
                                 emit_session_event(&app, SessionEvent {
                                     kind: "guest-left".into(),
                                     request_id: value["requestId"].as_str().map(str::to_string),
@@ -1792,6 +1891,92 @@ async fn run_host_stream(
     .await
 }
 
+async fn run_host_p2p_listener(
+    app: AppHandle,
+    endpoint: Endpoint,
+    mut cancel: watch::Receiver<bool>,
+    room_code: String,
+    target_port: u16,
+    authorizations: P2pAuthorizations,
+) {
+    loop {
+        tokio::select! {
+            _ = cancel.changed() => break,
+            incoming = endpoint.accept() => {
+                let Some(incoming) = incoming else { break; };
+                let app_for_connection = app.clone();
+                let code_for_connection = room_code.clone();
+                let authorizations_for_connection = authorizations.clone();
+                tokio::spawn(async move {
+                    let connection = match incoming.await {
+                        Ok(connection) => connection,
+                        Err(_) => return,
+                    };
+                    let peer_id = connection.remote_id();
+                    let Some(authorized_request) = authorizations_for_connection
+                        .lock()
+                        .await
+                        .get(&peer_id)
+                        .cloned()
+                    else {
+                        connection.close(1_u32.into(), b"not authorized");
+                        return;
+                    };
+
+                    let result = async {
+                        let (mut send, mut recv) = tokio::time::timeout(
+                            p2p::CONNECT_TIMEOUT,
+                            connection.accept_bi(),
+                        )
+                        .await
+                        .map_err(|_| "好友没有及时打开 UDP/QUIC 游戏流。".to_string())?
+                        .map_err(|error| format!("接受 UDP/QUIC 游戏流失败：{error}"))?;
+                        let handshake = tokio::time::timeout(
+                            p2p::CONNECT_TIMEOUT,
+                            p2p::read_handshake(&mut recv),
+                        )
+                        .await
+                        .map_err(|_| "读取 UDP/QUIC 游戏流握手超时。".to_string())??;
+                        if handshake.code != code_for_connection
+                            || handshake.request_id != authorized_request
+                        {
+                            return Err("UDP/QUIC 游戏流授权信息不匹配。".to_string());
+                        }
+
+                        let tcp = TcpStream::connect(("127.0.0.1", target_port))
+                            .await
+                            .map_err(|error| {
+                                format!(
+                                    "无法连接本地世界 127.0.0.1:{target_port}：{error}"
+                                )
+                            })?;
+                        tcp.set_nodelay(true).map_err(|error| {
+                            format!("无法启用本地世界低延迟模式：{error}")
+                        })?;
+                        send.write_all(&[p2p::READY_BYTE])
+                            .await
+                            .map_err(|error| format!("确认 UDP/QUIC 游戏流失败：{error}"))?;
+                        p2p::bridge_tcp(tcp, send, recv).await
+                    }
+                    .await;
+
+                    connection.close(0_u32.into(), b"stream finished");
+                    if let Err(message) = result {
+                        emit_session_event(&app_for_connection, SessionEvent {
+                            kind: "error".into(),
+                            request_id: Some(authorized_request),
+                            nickname: None,
+                            message: Some(message),
+                            connection_id: None,
+                        });
+                    }
+                });
+            }
+        }
+    }
+    endpoint.close().await;
+}
+
 #[tauri::command]
 async fn respond_join_request(
     state: State<'_, AppState>,
@@ -1823,6 +2008,25 @@ async fn join_room(
 
     let secret_bytes = random_secret()?;
     let public_key = public_key_base64(secret_bytes);
+    let guest_p2p_endpoint = match p2p::create_endpoint().await {
+        Ok(endpoint) => Some(endpoint),
+        Err(message) => {
+            emit_session_event(
+                &app,
+                SessionEvent {
+                    kind: "transport-fallback".into(),
+                    request_id: None,
+                    nickname: None,
+                    message: Some(format!("{message} 将使用兼容的 WebSocket 中继。")),
+                    connection_id: None,
+                },
+            );
+            None
+        }
+    };
+    let client_p2p_addr = guest_p2p_endpoint
+        .as_ref()
+        .and_then(|endpoint| p2p::endpoint_addr_json(endpoint).ok());
     let control_url = relay_endpoint(&effective_relay_url, "/control")?;
     let mut socket = connect_relay_socket(&control_url, Duration::from_secs(8))
         .await
@@ -1842,6 +2046,7 @@ async fn join_room(
             "code": code,
             "nickname": input.nickname,
             "clientPublicKey": public_key,
+            "clientP2pAddr": client_p2p_addr,
         }),
     )
     .await?;
@@ -1899,6 +2104,11 @@ async fn join_room(
             .unwrap_or_default()
             .to_string();
     }
+    let host_p2p_addr = approval["hostP2pAddr"]
+        .as_str()
+        .and_then(|value| p2p::parse_endpoint_addr(value).ok());
+    let p2p_target = guest_p2p_endpoint.zip(host_p2p_addr);
+    let p2p_available = p2p_target.is_some();
 
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -1924,6 +2134,7 @@ async fn join_room(
         code.clone(),
         request_id.clone(),
         shared_key,
+        p2p_target,
     ));
 
     *state.session.lock().await = Some(SessionHandle {
@@ -1939,6 +2150,7 @@ async fn join_room(
         expires_at,
         relay_url: effective_relay_url,
         used_invite_relay,
+        p2p_available,
     })
 }
 
@@ -2020,6 +2232,7 @@ async fn run_guest_listener(
     code: String,
     request_id: String,
     key: [u8; 32],
+    p2p_target: Option<(Endpoint, iroh::EndpointAddr)>,
 ) {
     loop {
         tokio::select! {
@@ -2041,6 +2254,7 @@ async fn run_guest_listener(
                         let relay_for_stream = relay_url.clone();
                         let code_for_stream = code.clone();
                         let request_for_stream = request_id.clone();
+                        let p2p_for_stream = p2p_target.clone();
                         tokio::spawn(async move {
                             emit_session_event(&app_for_stream, SessionEvent {
                                 kind: "game-connecting".into(),
@@ -2054,26 +2268,26 @@ async fn run_guest_listener(
                             let setup_started = Instant::now();
                             let log_snapshot = minecraft_log_snapshot();
                             let (ready_tx, mut ready_rx) = oneshot::channel();
-                            let stream = run_encrypted_stream(
+                            let stream = run_guest_stream(
+                                app_for_stream.clone(),
                                 &relay_for_stream,
                                 &code_for_stream,
                                 &request_for_stream,
                                 &connection_id,
-                                "guest",
                                 tcp,
                                 key,
+                                p2p_for_stream,
                                 Some(ready_tx),
                             );
                             tokio::pin!(stream);
                             let result = tokio::select! {
                                 ready = &mut ready_rx => {
-                                    if ready.is_ok() {
+                                    if let Ok(ready) = ready {
                                         emit_session_event(&app_for_stream, SessionEvent {
                                             kind: "game-connected".into(),
                                             request_id: Some(request_for_stream.clone()),
                                             nickname: None,
-                                            message: Some(format!(
-                                                "Minecraft 双向数据流已在 {} ms 内配对并开始转发。",
+                                            message: Some(ready.message(
                                                 setup_started.elapsed().as_millis()
                                             )),
                                             connection_id: Some(connection_id.clone()),
@@ -2120,6 +2334,115 @@ async fn run_guest_listener(
             }
         }
     }
+    if let Some((endpoint, _)) = p2p_target {
+        endpoint.close().await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_guest_stream(
+    app: AppHandle,
+    relay_url: &str,
+    code: &str,
+    request_id: &str,
+    connection_id: &str,
+    tcp: TcpStream,
+    key: [u8; 32],
+    p2p_target: Option<(Endpoint, iroh::EndpointAddr)>,
+    mut ready_tx: Option<oneshot::Sender<StreamReady>>,
+) -> Result<(), String> {
+    if let Some((endpoint, host_addr)) = p2p_target {
+        let handshake = p2p::StreamHandshake {
+            code: code.to_string(),
+            request_id: request_id.to_string(),
+            connection_id: connection_id.to_string(),
+        };
+        match p2p::open_stream(&endpoint, host_addr, &handshake).await {
+            Ok((connection, send, recv, status)) => {
+                if let Some(sender) = ready_tx.take() {
+                    let _ = sender.send(StreamReady::P2p {
+                        direct: status.direct,
+                        rtt_ms: status.rtt_ms,
+                    });
+                }
+                let monitor = tokio::spawn(monitor_p2p_path(
+                    app,
+                    connection.clone(),
+                    request_id.to_string(),
+                    connection_id.to_string(),
+                    status.direct,
+                ));
+                let result = p2p::bridge_tcp(tcp, send, recv).await;
+                connection.close(0_u32.into(), b"stream finished");
+                monitor.abort();
+                return result;
+            }
+            Err(error) => {
+                emit_session_event(
+                    &app,
+                    SessionEvent {
+                        kind: "transport-fallback".into(),
+                        request_id: Some(request_id.to_string()),
+                        nickname: None,
+                        message: Some(format!("{error} 正在自动回退到兼容的 WebSocket 中继。")),
+                        connection_id: Some(connection_id.to_string()),
+                    },
+                );
+            }
+        }
+    }
+
+    run_encrypted_stream(
+        relay_url,
+        code,
+        request_id,
+        connection_id,
+        "guest",
+        tcp,
+        key,
+        ready_tx,
+    )
+    .await
+}
+
+async fn monitor_p2p_path(
+    app: AppHandle,
+    connection: iroh::endpoint::Connection,
+    request_id: String,
+    connection_id: String,
+    mut direct: bool,
+) {
+    let mut events = connection.path_events();
+    while let Some(event) = events.next().await {
+        if matches!(event, iroh::endpoint::PathEvent::Selected { .. }) {
+            let status = p2p::transport_status(&connection);
+            if status.direct == direct {
+                continue;
+            }
+            direct = status.direct;
+            let message = if direct {
+                format!(
+                    "UDP/QUIC 已自动切换为点对点直连{}，后续区块数据不再经过中继。",
+                    status
+                        .rtt_ms
+                        .map(|value| format!("，往返延迟约 {value} ms"))
+                        .unwrap_or_default()
+                )
+            } else {
+                "点对点路径暂时不可用，UDP/QUIC 已无缝切回加密中继并继续尝试直连。".to_string()
+            };
+            emit_session_event(
+                &app,
+                SessionEvent {
+                    kind: "transport-changed".into(),
+                    request_id: Some(request_id.clone()),
+                    nickname: None,
+                    message: Some(message),
+                    connection_id: Some(connection_id.clone()),
+                },
+            );
+        }
+    }
 }
 
 async fn open_paired_relay_stream(
@@ -2147,10 +2470,8 @@ async fn open_paired_relay_stream(
             Err(error) => {
                 last_error = error;
                 if attempt < STREAM_PAIR_ATTEMPTS {
-                    tokio::time::sleep(Duration::from_millis(
-                        STREAM_RETRY_DELAYS_MS[attempt - 1],
-                    ))
-                    .await;
+                    tokio::time::sleep(Duration::from_millis(STREAM_RETRY_DELAYS_MS[attempt - 1]))
+                        .await;
                 }
                 continue;
             }
@@ -2200,10 +2521,7 @@ async fn open_paired_relay_stream(
             break;
         }
         if attempt < STREAM_PAIR_ATTEMPTS {
-            tokio::time::sleep(Duration::from_millis(
-                STREAM_RETRY_DELAYS_MS[attempt - 1],
-            ))
-            .await;
+            tokio::time::sleep(Duration::from_millis(STREAM_RETRY_DELAYS_MS[attempt - 1])).await;
         }
     }
 
@@ -2221,14 +2539,14 @@ async fn run_encrypted_stream(
     role: &str,
     tcp: TcpStream,
     key: [u8; 32],
-    mut ready_tx: Option<oneshot::Sender<()>>,
+    mut ready_tx: Option<oneshot::Sender<StreamReady>>,
 ) -> Result<(), String> {
     tcp.set_nodelay(true)
         .map_err(|error| format!("无法启用 Minecraft TCP 低延迟模式：{error}"))?;
     let websocket =
         open_paired_relay_stream(relay_url, code, request_id, connection_id, role).await?;
     if let Some(sender) = ready_tx.take() {
-        let _ = sender.send(());
+        let _ = sender.send(StreamReady::WebSocket);
     }
 
     let (mut tcp_read, mut tcp_write) = tcp.into_split();
@@ -2355,7 +2673,11 @@ fn proxy_url_from_host_port(host: &str, port: &str) -> Option<String> {
 fn proxy_url_from_environment() -> Option<String> {
     ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]
         .iter()
-        .find_map(|key| env::var(key).ok().and_then(|value| normalize_proxy_url(&value)))
+        .find_map(|key| {
+            env::var(key)
+                .ok()
+                .and_then(|value| normalize_proxy_url(&value))
+        })
 }
 
 fn parse_scutil_proxy(output: &str) -> Option<String> {
@@ -2372,10 +2694,7 @@ fn parse_scutil_proxy(output: &str) -> Option<String> {
         if entries.get(enabled_key).copied() != Some("1") {
             continue;
         }
-        if let (Some(host), Some(port)) = (
-            entries.get(host_key),
-            entries.get(port_key),
-        ) {
+        if let (Some(host), Some(port)) = (entries.get(host_key), entries.get(port_key)) {
             if let Some(proxy) = proxy_url_from_host_port(host, port) {
                 return Some(proxy);
             }
@@ -2450,19 +2769,11 @@ fn platform_system_proxy_url() -> Option<String> {
 
     for scheme in ["https", "http"] {
         let host = std::process::Command::new("gsettings")
-            .args([
-                "get",
-                &format!("org.gnome.system.proxy.{scheme}"),
-                "host",
-            ])
+            .args(["get", &format!("org.gnome.system.proxy.{scheme}"), "host"])
             .output()
             .ok()?;
         let port = std::process::Command::new("gsettings")
-            .args([
-                "get",
-                &format!("org.gnome.system.proxy.{scheme}"),
-                "port",
-            ])
+            .args(["get", &format!("org.gnome.system.proxy.{scheme}"), "port"])
             .output()
             .ok()?;
         if host.status.success() && port.status.success() {
@@ -2749,6 +3060,7 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
     fn stream_recovery_stays_inside_minecraft_login_budget() {
         let minecraft_login_budget = Duration::from_secs(30);
         assert!(STREAM_SETUP_TIMEOUT < minecraft_login_budget);
+        assert!(p2p::FALLBACK_BUDGET + STREAM_SETUP_TIMEOUT < minecraft_login_budget);
         assert_eq!(STREAM_RETRY_DELAYS_MS, [100, 250]);
     }
 

@@ -109,6 +109,7 @@ export function createRelayServer({ port = DEFAULT_PORT, host = "127.0.0.1", now
           hostSocket: socket,
           hostNickname: String(message.nickname || "房主").slice(0, 32),
           hostPublicKey: String(message.hostPublicKey || ""),
+          hostP2pAddr: typeof message.hostP2pAddr === "string" ? message.hostP2pAddr : null,
           expiresAt,
           joinRequests: new Set(),
           approvedRequests: new Set(),
@@ -134,6 +135,7 @@ export function createRelayServer({ port = DEFAULT_PORT, host = "127.0.0.1", now
           code,
           nickname: String(message.nickname || "好友").slice(0, 32),
           clientPublicKey: String(message.clientPublicKey || ""),
+          clientP2pAddr: typeof message.clientP2pAddr === "string" ? message.clientP2pAddr : null,
         });
 
         sendJson(socket, { type: "join_pending", requestId, hostNickname: room.hostNickname });
@@ -142,6 +144,7 @@ export function createRelayServer({ port = DEFAULT_PORT, host = "127.0.0.1", now
           requestId,
           nickname: String(message.nickname || "好友").slice(0, 32),
           clientPublicKey: String(message.clientPublicKey || ""),
+          clientP2pAddr: typeof message.clientP2pAddr === "string" ? message.clientP2pAddr : null,
         });
         return;
       }
@@ -160,6 +163,7 @@ export function createRelayServer({ port = DEFAULT_PORT, host = "127.0.0.1", now
             code: room.code,
             hostNickname: room.hostNickname,
             hostPublicKey: room.hostPublicKey,
+            hostP2pAddr: room.hostP2pAddr,
             expiresAt: room.expiresAt,
           });
           sendJson(room.hostSocket, {

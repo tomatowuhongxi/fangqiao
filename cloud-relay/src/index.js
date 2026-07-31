@@ -267,6 +267,8 @@ export class FangqiaoRelay extends DurableObject {
         code,
         nickname: String(payload.nickname || "房主").slice(0, 32),
         hostPublicKey: String(payload.hostPublicKey || ""),
+        hostP2pAddr:
+          typeof payload.hostP2pAddr === "string" ? payload.hostP2pAddr : null,
         expiresAt,
       });
       sendJson(socket, { type: "room_created", code, expiresAt });
@@ -299,6 +301,8 @@ export class FangqiaoRelay extends DurableObject {
         requestId,
         nickname,
         clientPublicKey: String(payload.clientPublicKey || ""),
+        clientP2pAddr:
+          typeof payload.clientP2pAddr === "string" ? payload.clientP2pAddr : null,
       });
       const hostState = socketState(host);
       sendJson(socket, {
@@ -311,6 +315,8 @@ export class FangqiaoRelay extends DurableObject {
         requestId,
         nickname,
         clientPublicKey: String(payload.clientPublicKey || ""),
+        clientP2pAddr:
+          typeof payload.clientP2pAddr === "string" ? payload.clientP2pAddr : null,
       });
       return;
     }
@@ -329,6 +335,7 @@ export class FangqiaoRelay extends DurableObject {
           code: state.code,
           hostNickname: state.nickname,
           hostPublicKey: state.hostPublicKey,
+          hostP2pAddr: state.hostP2pAddr,
           expiresAt: state.expiresAt,
         });
         sendJson(socket, {

@@ -103,8 +103,8 @@ export function SettingsView({
         <div>
           <strong>端到端加密始终开启</strong>
           <p>
-            方桥使用 X25519 协商密钥，并使用 AES-256-GCM
-            加密和认证每个游戏数据帧。
+            UDP/QUIC 点对点通道使用 TLS 1.3 验证双方设备；回退到 WebSocket
+            时仍使用 X25519 与 AES-256-GCM 加密每个游戏数据帧。
           </p>
         </div>
       </section>

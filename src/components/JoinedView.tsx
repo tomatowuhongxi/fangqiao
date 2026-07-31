@@ -119,7 +119,17 @@ export function JoinedView({
         </div>
       </div>
 
-      {usesQuickTunnel && (
+      {joined.p2pAvailable ? (
+        <div className="latency-notice" role="note">
+          <CircleCheck size={20} />
+          <span>
+            <strong>已启用 UDP/QUIC 点对点优先</strong>
+            <small>
+              游戏数据会自动尝试直连，失败时才经加密中继；点对点直连时双方会互相看到公网 IP。
+            </small>
+          </span>
+        </div>
+      ) : usesQuickTunnel ? (
         <div className="latency-notice" role="note">
           <AlertTriangle size={20} />
           <span>
@@ -130,7 +140,7 @@ export function JoinedView({
             </small>
           </span>
         </div>
-      )}
+      ) : null}
 
       <MinecraftTroubleshooter
         diagnosis={minecraftDiagnosis}

@@ -487,6 +487,12 @@ function App() {
         setGameConnected(true);
         setRelayMessage(event.message || "Minecraft 数据流已接通。");
       }
+      if (
+        event.kind === "transport-fallback" ||
+        event.kind === "transport-changed"
+      ) {
+        setRelayMessage(event.message || "方桥正在自动选择更稳定的传输路径。");
+      }
       if (event.kind === "game-disconnected") {
         setGameConnecting(false);
         setGameConnected(false);

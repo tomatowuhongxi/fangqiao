@@ -31,6 +31,7 @@ struct Room {
     host_tx: SocketSender,
     host_nickname: String,
     host_public_key: String,
+    host_p2p_addr: Option<String>,
     expires_at: u64,
     join_requests: HashSet<String>,
     approved_requests: HashSet<String>,
@@ -196,6 +197,7 @@ async fn control_socket(socket: WebSocket, state: RelayState) {
                     .as_str()
                     .unwrap_or_default()
                     .to_string();
+                let host_p2p_addr = value["hostP2pAddr"].as_str().map(str::to_string);
 
                 identity = Some(ControlIdentity::Host { code: code.clone() });
                 inner.rooms.insert(
@@ -205,6 +207,7 @@ async fn control_socket(socket: WebSocket, state: RelayState) {
                         host_tx: tx.clone(),
                         host_nickname,
                         host_public_key,
+                        host_p2p_addr,
                         expires_at,
                         join_requests: HashSet::new(),
                         approved_requests: HashSet::new(),
@@ -231,6 +234,7 @@ async fn control_socket(socket: WebSocket, state: RelayState) {
                     .as_str()
                     .unwrap_or_default()
                     .to_string();
+                let client_p2p_addr = value["clientP2pAddr"].as_str().map(str::to_string);
                 let request_id = Uuid::new_v4().simple().to_string();
                 let mut inner = state.inner.lock().await;
                 let Some(room) = inner.rooms.get_mut(&code) else {
@@ -283,7 +287,8 @@ async fn control_socket(socket: WebSocket, state: RelayState) {
                         "type": "join_request",
                         "requestId": request_id,
                         "nickname": nickname,
-                        "clientPublicKey": client_public_key
+                        "clientPublicKey": client_public_key,
+                        "clientP2pAddr": client_p2p_addr
                     }),
                 );
             }
@@ -313,6 +318,7 @@ async fn control_socket(socket: WebSocket, state: RelayState) {
                             "code": code,
                             "hostNickname": room.host_nickname,
                             "hostPublicKey": room.host_public_key,
+                            "hostP2pAddr": room.host_p2p_addr,
                             "expiresAt": room.expires_at
                         }),
                     );
@@ -610,6 +616,7 @@ mod tests {
                 "type": "create_room",
                 "nickname": "房主",
                 "hostPublicKey": "host-key",
+                "hostP2pAddr": "host-p2p-address",
                 "ttlMinutes": 180
             }),
         )
@@ -625,7 +632,8 @@ mod tests {
                 "type": "join_room",
                 "code": code,
                 "nickname": "好友",
-                "clientPublicKey": "guest-key"
+                "clientPublicKey": "guest-key",
+                "clientP2pAddr": "guest-p2p-address"
             }),
         )
         .await;
@@ -633,6 +641,7 @@ mod tests {
         let requested = next_client_json(&mut host).await;
         assert_eq!(pending["type"], "join_pending");
         assert_eq!(requested["type"], "join_request");
+        assert_eq!(requested["clientP2pAddr"], "guest-p2p-address");
 
         send_client_json(
             &mut host,
@@ -647,6 +656,7 @@ mod tests {
         let joined = next_client_json(&mut host).await;
         assert_eq!(approved["type"], "join_approved");
         assert_eq!(approved["hostPublicKey"], "host-key");
+        assert_eq!(approved["hostP2pAddr"], "host-p2p-address");
         assert_eq!(joined["type"], "guest_joined");
 
         let request_id = requested["requestId"].as_str().unwrap();

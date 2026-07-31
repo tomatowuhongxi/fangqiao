@@ -57,6 +57,7 @@ test("creates a room and completes an approved join", async (context) => {
     type: "create_room",
     nickname: "Lucky",
     hostPublicKey: "host-key",
+    hostP2pAddr: "host-p2p-address",
     ttlMinutes: 60,
   }));
   const created = await nextJson(host);
@@ -71,11 +72,13 @@ test("creates a room and completes an approved join", async (context) => {
     code: created.code,
     nickname: "Alex",
     clientPublicKey: "guest-key",
+    clientP2pAddr: "guest-p2p-address",
   }));
   const pending = await nextJson(guest);
   const request = await hostRequestPromise;
   assert.equal(pending.type, "join_pending");
   assert.equal(request.type, "join_request");
+  assert.equal(request.clientP2pAddr, "guest-p2p-address");
 
   const approvalPromise = nextJson(guest);
   host.send(JSON.stringify({
@@ -86,6 +89,7 @@ test("creates a room and completes an approved join", async (context) => {
   const approval = await approvalPromise;
   assert.equal(approval.type, "join_approved");
   assert.equal(approval.hostPublicKey, "host-key");
+  assert.equal(approval.hostP2pAddr, "host-p2p-address");
 });
 
 test("pairs two stream sockets and forwards binary frames unchanged", async (context) => {

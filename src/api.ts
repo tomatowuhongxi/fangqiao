@@ -358,6 +358,7 @@ export async function createRoom(input: {
     expiresAt: Date.now() + input.ttlMinutes * 60_000,
     targetPort: input.targetPort,
     relayUrl: input.relayUrl,
+    p2pAvailable: true,
   };
 }
 
@@ -385,6 +386,7 @@ export async function joinRoom(input: {
     expiresAt: Date.now() + 2 * 60 * 60_000,
     relayUrl: encodedRelay ? inviteRelayUrl : input.relayUrl,
     usedInviteRelay: input.code.includes("@"),
+    p2pAvailable: true,
   };
 }
 

@@ -1,11 +1,20 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { tmpdir } from "node:os";
+import { resolve } from "node:path";
 import { after, before, test } from "node:test";
 import { WebSocket } from "ws";
 
 const PORT = 8790;
 const HTTP_BASE = `http://127.0.0.1:${PORT}`;
 const WS_BASE = `ws://127.0.0.1:${PORT}`;
+const WRANGLER_ENTRY = resolve(
+  "node_modules",
+  "wrangler",
+  "bin",
+  "wrangler.js",
+);
+const WRANGLER_TEMP = resolve(tmpdir(), "fangqiao-wrangler-test");
 let worker;
 let workerLog = "";
 
@@ -56,8 +65,9 @@ async function waitForWorker() {
 
 before(async () => {
   worker = spawn(
-    "./node_modules/.bin/wrangler",
+    process.execPath,
     [
+      WRANGLER_ENTRY,
       "dev",
       "--config",
       "cloud-relay/wrangler.jsonc",
@@ -72,8 +82,8 @@ before(async () => {
       env: {
         ...process.env,
         WRANGLER_SEND_METRICS: "false",
-        XDG_CONFIG_HOME: "/private/tmp/fangqiao-wrangler-config",
-        XDG_CACHE_HOME: "/private/tmp/fangqiao-wrangler-cache",
+        XDG_CONFIG_HOME: resolve(WRANGLER_TEMP, "config"),
+        XDG_CACHE_HOME: resolve(WRANGLER_TEMP, "cache"),
       },
       stdio: ["ignore", "pipe", "pipe"],
     },

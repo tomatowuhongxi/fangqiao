@@ -93,11 +93,11 @@ export async function checkForAppUpdate(): Promise<AppUpdateInfo> {
     const available = mockState === "available";
     return {
       currentVersion: packageMetadata.version,
-      latestVersion: available ? "0.3.2" : packageMetadata.version,
+      latestVersion: available ? "0.3.4" : packageMetadata.version,
       available,
       connectionMode: mockState === "proxy" ? "system-proxy" : "direct",
       notes: available
-        ? "改善远程房间稳定性，并修复连接超时与延迟诊断问题。"
+        ? "继续改善点对点连接与网络路径诊断。"
         : undefined,
       publishedAt: available ? "2026-07-30T13:30:00.000Z" : undefined,
     };
@@ -338,6 +338,7 @@ export async function createRoom(input: {
   targetPort: number;
   ttlMinutes: number;
   relayUrl: string;
+  hostRelayUrl?: string;
 }): Promise<RoomCreated> {
   if (isTauri) {
     return invoke<RoomCreated>("create_room", { input });
@@ -352,6 +353,7 @@ export async function createRoom(input: {
     shareRelayUrl: input.relayUrl.startsWith("wss://")
       ? input.relayUrl
       : "ws://192.168.1.23:8787",
+    hostRelayUrl: input.hostRelayUrl || input.relayUrl,
     relayScope: input.relayUrl.startsWith("wss://") ? "public" : "lan",
     expiresAt: Date.now() + input.ttlMinutes * 60_000,
     targetPort: input.targetPort,

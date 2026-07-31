@@ -119,7 +119,7 @@ jobs:
         run: |
           tag="${{ github.ref_name }}"
           title="方桥 $tag"
-          notes="修复应用更新无法读取系统代理的问题；包含 macOS Apple Silicon 与 Windows x64 安装包。"
+          notes="降低免费远程房间延迟：好友仍经 Cloudflare 公网入口，房主控制与游戏流量改走本机回程，避免重复公网绕行；压缩失败重试间隔并显示实际配对耗时；包含 macOS Apple Silicon 与 Windows x64 安装包。"
 
           if ! gh release view "$tag" >/dev/null 2>&1; then
             gh release create "$tag" \

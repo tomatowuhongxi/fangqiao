@@ -61,6 +61,10 @@ export function RoomReadyView({
   onDecision,
   onAnalyzeMinecraft,
 }: RoomReadyViewProps) {
+  const usesLocalHostReturn =
+    /^ws:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d+\/?$/i.test(
+      room.hostRelayUrl,
+    );
   return (
     <div className="screen screen--ready">
       <header className="ready-heading">
@@ -87,7 +91,9 @@ export function RoomReadyView({
           {room.relayScope === "lan"
             ? `已包含房主局域网地址 ${room.shareRelayUrl}，朋友无需修改设置。`
             : room.relayScope === "public"
-              ? `已包含公网中继 ${room.shareRelayUrl}。`
+              ? usesLocalHostReturn
+                ? `已包含公网入口 ${room.shareRelayUrl}；房主已启用本机回程，避免重复绕行公网。`
+                : `已包含公网中继 ${room.shareRelayUrl}。`
               : "没有找到可分享的局域网地址；请配置公网中继后重新创建房间。"}
         </div>
         <div className="expiry">

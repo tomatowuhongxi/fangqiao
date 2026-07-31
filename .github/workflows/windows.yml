@@ -21,10 +21,10 @@ jobs:
 
     steps:
       - name: 检出源码
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: 安装 Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -131,7 +131,7 @@ jobs:
           Get-ChildItem $output -File | Format-Table Name, Length
 
       - name: 上传工作流产物
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Fangqiao-Windows-x64-v${{ steps.version.outputs.value }}
           path: out/windows/*
@@ -146,13 +146,16 @@ jobs:
         run: |
           $tag = "${{ github.ref_name }}"
           $title = "方桥 $tag"
-          $notes = @"
-          方桥 Windows 10/11 x64 安装包。
+          $notes = "修复应用更新无法读取系统代理的问题；包含 macOS Apple Silicon 与 Windows x64 安装包。"
 
-          下载 ``Fangqiao_${{ steps.version.outputs.value }}_windows_x64-setup.exe`` 即可安装。
-          当前安装包尚未使用商业代码签名证书，Windows SmartScreen 可能显示“未知发布者”。
-          "@
-          gh release create $tag out/windows/* `
-            --title $title `
-            --notes $notes `
-            --verify-tag
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag `
+              --title $title `
+              --notes $notes `
+              --verify-tag
+            if ($LASTEXITCODE -ne 0) {
+              gh release view $tag
+            }
+          }
+          gh release upload $tag out/windows/* --clobber

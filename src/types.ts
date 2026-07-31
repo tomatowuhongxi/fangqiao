@@ -67,6 +67,7 @@ export type AppUpdateInfo = {
   currentVersion: string;
   latestVersion: string;
   available: boolean;
+  connectionMode?: "direct" | "system-proxy";
   notes?: string;
   publishedAt?: string;
 };

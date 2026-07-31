@@ -173,10 +173,14 @@ function App() {
       const info = await checkForAppUpdate();
       setUpdateInfo(info);
       setUpdateState(info.available ? "available" : "latest");
+      const connectionMessage =
+        info.connectionMode === "system-proxy"
+          ? "已通过系统代理完成检查。"
+          : "";
       setUpdateMessage(
         info.available
-          ? `当前版本 v${info.currentVersion}，建议升级后再与朋友联机。`
-          : "你和朋友使用这一版本即可继续联机。",
+          ? `${connectionMessage}当前版本 v${info.currentVersion}，建议升级后再与朋友联机。`
+          : `${connectionMessage}你和朋友使用这一版本即可继续联机。`,
       );
     } catch (reason) {
       setUpdateState("error");

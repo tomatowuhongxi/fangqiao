@@ -2,7 +2,7 @@
 
 方桥是一个面向 Minecraft Java 版的跨平台联机桥接器。它让房主把“对局域网开放”的世界通过加密中继分享给朋友，无需修改路由器端口，也不要求参与者使用相同的桌面操作系统。
 
-当前版本：`v0.3.1 低延迟稳定版`
+当前版本：`v0.3.2 更新代理修复版`
 
 ## 已实现
 
@@ -31,6 +31,7 @@
 - 自动读取最近一次 Minecraft 日志，区分网络故障、版本不一致与 Forge/整合包握手失败
 - 启动后自动检查方桥新版本，并在设置页显示版本、更新说明和下载进度
 - 发现新版本时在所有页面持续显示更新提示，提醒联机双方保持版本一致
+- 自动读取 macOS、Windows 与 Linux 的系统 HTTP/HTTPS 代理；代理不可用时回退直连
 - 使用 Tauri Updater + Minisign 公钥验证更新包，验证失败时拒绝安装
 - 更新安装完成后自动重启；房间进行中会阻止更新，避免中断朋友游戏
 
@@ -91,7 +92,7 @@ FANGQIAO_RELAY_HOST=0.0.0.0 FANGQIAO_RELAY_PORT=8787 npm run relay
 
 ### 3. 朋友加入
 
-1. 双方都升级到 v0.3.1。打开方桥并粘贴完整的跨设备连接码；免费远程码形如 `ABCD-EFGH@wss://随机名称.trycloudflare.com`。
+1. 双方都升级到 v0.3.2。打开方桥并粘贴完整的跨设备连接码；免费远程码形如 `ABCD-EFGH@wss://随机名称.trycloudflare.com`。
 2. 等待房主批准。
 3. 方桥显示本地地址后，在 Minecraft 的“多人游戏 → 直接连接”中输入该地址，例如 `127.0.0.1:53142`。
 
@@ -126,13 +127,14 @@ Windows 与 Linux 安装包需要分别在对应系统上构建。Tauri 的系�
 
 ### 无 Windows 电脑时自动构建
 
-项目包含 `.github/workflows/windows.yml`。它使用 GitHub 托管的
-`windows-latest` 环境构建 Windows 10/11 x64 的 NSIS 安装包：
+项目包含 `.github/workflows/windows.yml` 与 `.github/workflows/macos.yml`。
+它们使用 GitHub 托管环境同步构建 Windows 10/11 x64 的 NSIS 安装包和
+macOS Apple Silicon 应用：
 
-- 在 GitHub 的“Actions → 构建 Windows x64”中可手动运行测试构建。
-- 推送与 `package.json` 版本一致的 `v*` 标签时，会自动建立 GitHub Release。
+- 在 GitHub 的 Actions 页面可手动运行任一平台的测试构建。
+- 推送与 `package.json` 版本一致的 `v*` 标签时，两个工作流会把产物合并到同一个 GitHub Release。
 - 普通手动构建在未配置更新密钥时仍会生成可安装的 `setup.exe`。
-- 标签发布必须配置 `TAURI_SIGNING_PRIVATE_KEY`，并会同时生成 Tauri
+- macOS 构建和标签发布必须配置 `TAURI_SIGNING_PRIVATE_KEY`，并会同时生成 Tauri
   v2 可直接安装和更新的 `setup.exe` 及其 `.sig` 签名。
 
 首次配置仓库密钥：
@@ -151,6 +153,7 @@ Windows 与 Linux 安装包需要分别在对应系统上构建。Tauri 的系�
 
 v0.2.3 及更早版本没有更新器，因此朋友需要手动安装 v0.3.0 一次。从 v0.3.1
 开始，方桥会在启动后自动检查，并允许在“设置 → 应用更新”中下载安装。
+v0.3.2 起，更新检查会自动使用系统 HTTP/HTTPS 代理，并在代理不可用时尝试直连。
 
 更新清单和签名包由免费的静态 Vercel 项目托管：
 
@@ -189,8 +192,8 @@ GitHub Actions 下载 Windows 构建产物后，可将签名安装包加入更�
 ```bash
 npm run update:prepare -- \
   --target windows-x86_64 \
-  --artifact "work/windows-v0.3.1/Fangqiao_0.3.1_windows_x64-setup.exe" \
-  --signature "work/windows-v0.3.1/Fangqiao_0.3.1_windows_x64-setup.exe.sig" \
+  --artifact "work/windows-v0.3.2/Fangqiao_0.3.2_windows_x64-setup.exe" \
+  --signature "work/windows-v0.3.2/Fangqiao_0.3.2_windows_x64-setup.exe.sig" \
   --notes "本次更新说明"
 ```
 
@@ -214,7 +217,7 @@ npm run update:prepare -- \
 ## MVP 限制
 
 - 当前随附的是 Apple Silicon macOS 开发构建，尚未使用 Apple Developer ID 签名或公证；macOS 对本地网络授权的身份追踪可能不如正式签名稳定。
-- v0.3.1 发布流程同时生成 macOS Apple Silicon 与 Windows x64 签名更新包；Linux 和 Intel Mac 仍需在对应构建环境产出并上传。
+- v0.3.2 发布流程同时生成 macOS Apple Silicon 与 Windows x64 签名更新包；Linux 和 Intel Mac 仍需在对应构建环境产出并上传。
 - 免费异地联机依赖 Cloudflare Quick Tunnel，地址是临时的，结束房间或退出方桥后失效。
 - 中继目前保存在内存中，服务重启会结束全部房间。
 - 目前流量都经中继传输，尚未加入 NAT 穿透或 P2P 直连。

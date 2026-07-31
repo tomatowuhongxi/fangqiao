@@ -38,6 +38,47 @@ let pendingAppUpdate: Update | null = null;
 const MOCK_QUICK_TUNNEL_URL =
   "wss://gentle-bridge-demo.trycloudflare.com";
 
+type NativeUpdateCheck = {
+  update: Update | null;
+  connectionMode: "direct" | "system-proxy";
+};
+
+async function checkNativeAppUpdate(): Promise<NativeUpdateCheck> {
+  const systemProxy = await invoke<string | null>("system_proxy_url").catch(
+    () => null,
+  );
+  if (systemProxy) {
+    try {
+      return {
+        update: await check({ timeout: 15_000, proxy: systemProxy }),
+        connectionMode: "system-proxy",
+      };
+    } catch {
+      try {
+        return {
+          update: await check({ timeout: 8_000 }),
+          connectionMode: "direct",
+        };
+      } catch {
+        throw new Error(
+          "无法连接方桥更新服务：系统代理和直连均不可用。请确认代理软件正在运行；若仍失败，请开启 TUN/虚拟网卡模式后重试。",
+        );
+      }
+    }
+  }
+
+  try {
+    return {
+      update: await check({ timeout: 15_000 }),
+      connectionMode: "direct",
+    };
+  } catch {
+    throw new Error(
+      "无法连接方桥更新服务，且未检测到可用的系统 HTTP/HTTPS 代理。请检查网络，或在代理软件中开启系统代理/TUN 模式后重试。",
+    );
+  }
+}
+
 export async function checkForAppUpdate(): Promise<AppUpdateInfo> {
   if (!isTauri) {
     await delay(420);
@@ -45,13 +86,16 @@ export async function checkForAppUpdate(): Promise<AppUpdateInfo> {
       "qaUpdate",
     );
     if (mockState === "error") {
-      throw new Error("暂时无法连接方桥更新服务，请稍后重试。");
+      throw new Error(
+        "无法连接方桥更新服务，且未检测到可用的系统 HTTP/HTTPS 代理。请检查网络，或在代理软件中开启系统代理/TUN 模式后重试。",
+      );
     }
     const available = mockState === "available";
     return {
       currentVersion: packageMetadata.version,
       latestVersion: available ? "0.3.2" : packageMetadata.version,
       available,
+      connectionMode: mockState === "proxy" ? "system-proxy" : "direct",
       notes: available
         ? "改善远程房间稳定性，并修复连接超时与延迟诊断问题。"
         : undefined,
@@ -63,12 +107,13 @@ export async function checkForAppUpdate(): Promise<AppUpdateInfo> {
     await pendingAppUpdate.close().catch(() => undefined);
     pendingAppUpdate = null;
   }
-  const update = await check({ timeout: 15_000 });
+  const { update, connectionMode } = await checkNativeAppUpdate();
   if (!update) {
     return {
       currentVersion: packageMetadata.version,
       latestVersion: packageMetadata.version,
       available: false,
+      connectionMode,
     };
   }
   pendingAppUpdate = update;
@@ -76,6 +121,7 @@ export async function checkForAppUpdate(): Promise<AppUpdateInfo> {
     currentVersion: update.currentVersion,
     latestVersion: update.version,
     available: true,
+    connectionMode,
     notes: update.body,
     publishedAt: update.date,
   };

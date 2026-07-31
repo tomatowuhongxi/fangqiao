@@ -2257,6 +2257,190 @@ async fn end_session(state: State<'_, AppState>) -> Result<(), String> {
     Ok(())
 }
 
+fn normalize_proxy_url(value: &str) -> Option<String> {
+    let value = value.trim().trim_matches(['\'', '"']);
+    if value.is_empty() || value.eq_ignore_ascii_case("direct") {
+        return None;
+    }
+    if value.contains("://") {
+        Some(value.to_string())
+    } else {
+        Some(format!("http://{value}"))
+    }
+}
+
+fn proxy_url_from_mapping(value: &str) -> Option<String> {
+    if !value.contains('=') {
+        return normalize_proxy_url(value);
+    }
+
+    let mut fallback = None;
+    for item in value.split(';') {
+        let Some((kind, address)) = item.split_once('=') else {
+            continue;
+        };
+        let normalized = normalize_proxy_url(address);
+        match kind.trim().to_ascii_lowercase().as_str() {
+            "https" if normalized.is_some() => return normalized,
+            "http" if fallback.is_none() => fallback = normalized,
+            _ => {}
+        }
+    }
+    fallback
+}
+
+fn proxy_url_from_host_port(host: &str, port: &str) -> Option<String> {
+    let host = host.trim().trim_matches(['\'', '"']);
+    let port = port.trim().trim_matches(['\'', '"']);
+    if host.is_empty() || port.parse::<u16>().ok()? == 0 {
+        return None;
+    }
+    if host.contains("://") {
+        return normalize_proxy_url(host);
+    }
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    Some(format!("http://{host}:{port}"))
+}
+
+fn proxy_url_from_environment() -> Option<String> {
+    ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]
+        .iter()
+        .find_map(|key| env::var(key).ok().and_then(|value| normalize_proxy_url(&value)))
+}
+
+fn parse_scutil_proxy(output: &str) -> Option<String> {
+    let entries = output
+        .lines()
+        .filter_map(|line| line.trim().split_once(':'))
+        .map(|(key, value)| (key.trim(), value.trim()))
+        .collect::<HashMap<_, _>>();
+
+    for (enabled_key, host_key, port_key) in [
+        ("HTTPSEnable", "HTTPSProxy", "HTTPSPort"),
+        ("HTTPEnable", "HTTPProxy", "HTTPPort"),
+    ] {
+        if entries.get(enabled_key).copied() != Some("1") {
+            continue;
+        }
+        if let (Some(host), Some(port)) = (
+            entries.get(host_key),
+            entries.get(port_key),
+        ) {
+            if let Some(proxy) = proxy_url_from_host_port(host, port) {
+                return Some(proxy);
+            }
+        }
+    }
+    None
+}
+
+fn parse_windows_proxy(output: &str) -> Option<String> {
+    let enabled = output
+        .lines()
+        .find(|line| line.contains("ProxyEnable"))
+        .and_then(|line| line.split_whitespace().last())
+        .is_some_and(|value| value == "0x1" || value == "1");
+    if !enabled {
+        return None;
+    }
+
+    output
+        .lines()
+        .find(|line| line.contains("ProxyServer"))
+        .and_then(|line| line.split_once("REG_SZ"))
+        .and_then(|(_, value)| proxy_url_from_mapping(value))
+}
+
+#[cfg(target_os = "macos")]
+fn platform_system_proxy_url() -> Option<String> {
+    let output = std::process::Command::new("/usr/sbin/scutil")
+        .arg("--proxy")
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| parse_scutil_proxy(&String::from_utf8_lossy(&output.stdout)))
+        .flatten()
+}
+
+#[cfg(target_os = "windows")]
+fn platform_system_proxy_url() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+
+    let output = std::process::Command::new("reg.exe")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        ])
+        .creation_flags(0x08000000)
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| parse_windows_proxy(&String::from_utf8_lossy(&output.stdout)))
+        .flatten()
+}
+
+#[cfg(target_os = "linux")]
+fn platform_system_proxy_url() -> Option<String> {
+    let mode = std::process::Command::new("gsettings")
+        .args(["get", "org.gnome.system.proxy", "mode"])
+        .output()
+        .ok()?;
+    if !mode.status.success()
+        || String::from_utf8_lossy(&mode.stdout)
+            .trim()
+            .trim_matches(['\'', '"'])
+            != "manual"
+    {
+        return None;
+    }
+
+    for scheme in ["https", "http"] {
+        let host = std::process::Command::new("gsettings")
+            .args([
+                "get",
+                &format!("org.gnome.system.proxy.{scheme}"),
+                "host",
+            ])
+            .output()
+            .ok()?;
+        let port = std::process::Command::new("gsettings")
+            .args([
+                "get",
+                &format!("org.gnome.system.proxy.{scheme}"),
+                "port",
+            ])
+            .output()
+            .ok()?;
+        if host.status.success() && port.status.success() {
+            if let Some(proxy) = proxy_url_from_host_port(
+                &String::from_utf8_lossy(&host.stdout),
+                &String::from_utf8_lossy(&port.stdout),
+            ) {
+                return Some(proxy);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+fn platform_system_proxy_url() -> Option<String> {
+    None
+}
+
+#[tauri::command]
+fn system_proxy_url() -> Option<String> {
+    proxy_url_from_environment().or_else(platform_system_proxy_url)
+}
+
 #[tauri::command]
 fn platform_name() -> &'static str {
     std::env::consts::OS
@@ -2295,6 +2479,7 @@ pub fn run() {
             respond_join_request,
             join_room,
             end_session,
+            system_proxy_url,
             platform_name,
         ])
         .run(tauri::generate_context!())
@@ -2304,6 +2489,75 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalizes_proxy_addresses() {
+        assert_eq!(
+            normalize_proxy_url("127.0.0.1:7897"),
+            Some("http://127.0.0.1:7897".to_string())
+        );
+        assert_eq!(
+            normalize_proxy_url(" http://proxy.example:8080 "),
+            Some("http://proxy.example:8080".to_string())
+        );
+        assert_eq!(normalize_proxy_url("DIRECT"), None);
+    }
+
+    #[test]
+    fn parses_macos_https_system_proxy() {
+        let output = r#"
+<dictionary> {
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7897
+  HTTPSProxy : 127.0.0.1
+}
+"#;
+        assert_eq!(
+            parse_scutil_proxy(output),
+            Some("http://127.0.0.1:7897".to_string())
+        );
+    }
+
+    #[test]
+    fn ignores_disabled_macos_system_proxy() {
+        let output = r#"
+<dictionary> {
+  HTTPEnable : 0
+  HTTPPort : 7897
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 0
+  HTTPSPort : 7897
+  HTTPSProxy : 127.0.0.1
+}
+"#;
+        assert_eq!(parse_scutil_proxy(output), None);
+    }
+
+    #[test]
+    fn parses_windows_protocol_proxy_mapping() {
+        let output = r#"
+HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
+    ProxyEnable    REG_DWORD    0x1
+    ProxyServer    REG_SZ    http=127.0.0.1:7890;https=127.0.0.1:7897
+"#;
+        assert_eq!(
+            parse_windows_proxy(output),
+            Some("http://127.0.0.1:7897".to_string())
+        );
+    }
+
+    #[test]
+    fn ignores_disabled_windows_system_proxy() {
+        let output = r#"
+HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
+    ProxyEnable    REG_DWORD    0x0
+    ProxyServer    REG_SZ    127.0.0.1:7897
+"#;
+        assert_eq!(parse_windows_proxy(output), None);
+    }
 
     #[test]
     fn parses_minecraft_lan_announcement() {

@@ -157,6 +157,7 @@ test("creates, approves, pairs, and forwards an encrypted frame", async (context
   assert.equal(request.type, "join_request");
 
   const approvalPromise = nextJson(guest);
+  const joinedPromise = nextJson(host);
   host.send(
     JSON.stringify({
       type: "join_decision",
@@ -164,9 +165,14 @@ test("creates, approves, pairs, and forwards an encrypted frame", async (context
       approved: true,
     }),
   );
-  const approval = await approvalPromise;
+  const [approval, joined] = await Promise.all([
+    approvalPromise,
+    joinedPromise,
+  ]);
   assert.equal(approval.type, "join_approved");
   assert.equal(approval.hostPublicKey, "host-key");
+  assert.equal(joined.type, "guest_joined");
+  assert.equal(joined.requestId, request.requestId);
 
   const guestStream = await connect(`${WS_BASE}/stream`);
   sockets.push(guestStream);

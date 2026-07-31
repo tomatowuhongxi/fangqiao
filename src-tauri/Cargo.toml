@@ -35,3 +35,10 @@ tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 uuid = { version = "1", features = ["v4"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
+
+# `wmi 0.18.4` declares independent broad ranges for `windows` and
+# `windows-core`. In a Tauri + Iroh graph Cargo can select different
+# generations for the two crates, which does not compile on Windows. Keep the
+# upstream source locally with both dependencies pinned to the same generation.
+[patch.crates-io]
+wmi = { path = "vendor/wmi" }

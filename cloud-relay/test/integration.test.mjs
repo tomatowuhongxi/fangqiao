@@ -133,6 +133,7 @@ test("creates, approves, pairs, and forwards an encrypted frame", async (context
       type: "create_room",
       nickname: "Lucky",
       hostPublicKey: "host-key",
+      hostP2pAddr: "host-p2p-address",
       ttlMinutes: 60,
     }),
   );
@@ -149,12 +150,14 @@ test("creates, approves, pairs, and forwards an encrypted frame", async (context
       code: room.code,
       nickname: "Alex",
       clientPublicKey: "guest-key",
+      clientP2pAddr: "guest-p2p-address",
     }),
   );
   const pending = await nextJson(guest);
   const request = await requestPromise;
   assert.equal(pending.type, "join_pending");
   assert.equal(request.type, "join_request");
+  assert.equal(request.clientP2pAddr, "guest-p2p-address");
 
   const approvalPromise = nextJson(guest);
   const joinedPromise = nextJson(host);
@@ -171,6 +174,7 @@ test("creates, approves, pairs, and forwards an encrypted frame", async (context
   ]);
   assert.equal(approval.type, "join_approved");
   assert.equal(approval.hostPublicKey, "host-key");
+  assert.equal(approval.hostP2pAddr, "host-p2p-address");
   assert.equal(joined.type, "guest_joined");
   assert.equal(joined.requestId, request.requestId);
 

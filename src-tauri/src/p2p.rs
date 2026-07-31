@@ -1,0 +1,270 @@
+use futures_util::StreamExt;
+use iroh::{
+    endpoint::{presets, Connection, RecvStream, SendStream},
+    Endpoint, EndpointAddr,
+};
+use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
+use tokio::{io::AsyncWriteExt, net::TcpStream};
+
+pub(crate) const ALPN: &[u8] = b"fangqiao/minecraft/1";
+pub(crate) const ONLINE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+pub(crate) const ACK_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const FALLBACK_BUDGET: Duration = Duration::from_secs(6);
+const DIRECT_PATH_WAIT: Duration = Duration::from_millis(1200);
+const GRACEFUL_FINISH_TIMEOUT: Duration = Duration::from_secs(2);
+const HANDSHAKE_LIMIT: usize = 4096;
+pub(crate) const READY_BYTE: u8 = 0x51;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StreamHandshake {
+    pub code: String,
+    pub request_id: String,
+    pub connection_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TransportStatus {
+    pub direct: bool,
+    pub rtt_ms: Option<u64>,
+}
+
+pub(crate) async fn create_endpoint() -> Result<Endpoint, String> {
+    let endpoint = Endpoint::builder(presets::N0)
+        .alpns(vec![ALPN.to_vec()])
+        .bind()
+        .await
+        .map_err(|error| format!("无法启动 UDP/QUIC 端点：{error}"))?;
+
+    if tokio::time::timeout(ONLINE_TIMEOUT, endpoint.online())
+        .await
+        .is_err()
+    {
+        endpoint.close().await;
+        return Err("UDP/QUIC 端点在 5 秒内未能连接打洞服务。".to_string());
+    }
+    Ok(endpoint)
+}
+
+pub(crate) fn endpoint_addr_json(endpoint: &Endpoint) -> Result<String, String> {
+    serde_json::to_string(&endpoint.addr())
+        .map_err(|error| format!("无法编码 UDP/QUIC 地址：{error}"))
+}
+
+pub(crate) fn parse_endpoint_addr(value: &str) -> Result<EndpointAddr, String> {
+    serde_json::from_str(value).map_err(|error| format!("无法解析 UDP/QUIC 地址：{error}"))
+}
+
+pub(crate) async fn open_stream(
+    endpoint: &Endpoint,
+    remote: EndpointAddr,
+    handshake: &StreamHandshake,
+) -> Result<(Connection, SendStream, RecvStream, TransportStatus), String> {
+    let connection = tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect(remote, ALPN))
+        .await
+        .map_err(|_| "UDP/QUIC 点对点连接在 4 秒内没有响应。".to_string())?
+        .map_err(|error| format!("UDP/QUIC 点对点连接失败：{error}"))?;
+    let (mut send, mut recv) = connection
+        .open_bi()
+        .await
+        .map_err(|error| format!("无法打开 UDP/QUIC 游戏流：{error}"))?;
+    write_handshake(&mut send, handshake).await?;
+
+    let mut ready = [0_u8; 1];
+    tokio::time::timeout(ACK_TIMEOUT, recv.read_exact(&mut ready))
+        .await
+        .map_err(|_| "房主没有及时确认 UDP/QUIC 游戏流。".to_string())?
+        .map_err(|error| format!("读取 UDP/QUIC 游戏流确认失败：{error}"))?;
+    if ready[0] != READY_BYTE {
+        return Err("房主拒绝了 UDP/QUIC 游戏流。".to_string());
+    }
+
+    let status = wait_for_preferred_path(&connection).await;
+    Ok((connection, send, recv, status))
+}
+
+pub(crate) async fn write_handshake(
+    send: &mut SendStream,
+    handshake: &StreamHandshake,
+) -> Result<(), String> {
+    let payload = serde_json::to_vec(handshake)
+        .map_err(|error| format!("无法编码 UDP/QUIC 握手：{error}"))?;
+    if payload.len() > HANDSHAKE_LIMIT {
+        return Err("UDP/QUIC 握手数据过大。".to_string());
+    }
+    send.write_all(&(payload.len() as u32).to_be_bytes())
+        .await
+        .map_err(|error| format!("发送 UDP/QUIC 握手长度失败：{error}"))?;
+    send.write_all(&payload)
+        .await
+        .map_err(|error| format!("发送 UDP/QUIC 握手失败：{error}"))
+}
+
+pub(crate) async fn read_handshake(recv: &mut RecvStream) -> Result<StreamHandshake, String> {
+    let mut length = [0_u8; 4];
+    recv.read_exact(&mut length)
+        .await
+        .map_err(|error| format!("读取 UDP/QUIC 握手长度失败：{error}"))?;
+    let length = u32::from_be_bytes(length) as usize;
+    if length == 0 || length > HANDSHAKE_LIMIT {
+        return Err("UDP/QUIC 握手长度无效。".to_string());
+    }
+    let mut payload = vec![0_u8; length];
+    recv.read_exact(&mut payload)
+        .await
+        .map_err(|error| format!("读取 UDP/QUIC 握手失败：{error}"))?;
+    serde_json::from_slice(&payload).map_err(|error| format!("UDP/QUIC 握手格式无效：{error}"))
+}
+
+pub(crate) async fn bridge_tcp(
+    tcp: TcpStream,
+    mut send: SendStream,
+    mut recv: RecvStream,
+) -> Result<(), String> {
+    tcp.set_nodelay(true)
+        .map_err(|error| format!("无法启用 Minecraft TCP 低延迟模式：{error}"))?;
+    let (mut tcp_read, mut tcp_write) = tcp.into_split();
+
+    let upload = async {
+        tokio::io::copy(&mut tcp_read, &mut send)
+            .await
+            .map_err(|error| format!("向 UDP/QUIC 通道发送游戏数据失败：{error}"))?;
+        finish_send_stream(&mut send).await
+    };
+    let download = async {
+        tokio::io::copy(&mut recv, &mut tcp_write)
+            .await
+            .map_err(|error| format!("从 UDP/QUIC 通道接收游戏数据失败：{error}"))?;
+        tcp_write
+            .shutdown()
+            .await
+            .map_err(|error| format!("关闭本地 Minecraft 写入流失败：{error}"))
+    };
+
+    tokio::try_join!(upload, download)?;
+    Ok(())
+}
+
+async fn finish_send_stream(send: &mut SendStream) -> Result<(), String> {
+    send.finish()
+        .map_err(|error| format!("结束 UDP/QUIC 发送流失败：{error}"))?;
+    // finish() only queues the QUIC FIN. Keep the connection alive briefly so
+    // the peer can acknowledge every buffered byte before Connection::close.
+    let _ = tokio::time::timeout(GRACEFUL_FINISH_TIMEOUT, send.stopped()).await;
+    Ok(())
+}
+
+pub(crate) fn transport_status(connection: &Connection) -> TransportStatus {
+    let paths = connection.paths();
+    let selected = paths.iter().find(|path| path.is_selected());
+    TransportStatus {
+        direct: selected.as_ref().is_some_and(|path| path.is_ip()),
+        rtt_ms: selected.map(|path| path.rtt().as_millis() as u64),
+    }
+}
+
+async fn wait_for_preferred_path(connection: &Connection) -> TransportStatus {
+    let initial = transport_status(connection);
+    if initial.direct {
+        return initial;
+    }
+
+    let deadline = Instant::now() + DIRECT_PATH_WAIT;
+    let mut paths = connection.paths_stream();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return transport_status(connection);
+        }
+        match tokio::time::timeout(remaining, paths.next()).await {
+            Ok(Some(snapshot)) => {
+                if let Some(selected) = snapshot.iter().find(|path| path.is_selected()) {
+                    let status = TransportStatus {
+                        direct: selected.is_ip(),
+                        rtt_ms: Some(selected.rtt().as_millis() as u64),
+                    };
+                    if status.direct {
+                        return status;
+                    }
+                }
+            }
+            _ => return transport_status(connection),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handshake_uses_camel_case_and_round_trips() {
+        let handshake = StreamHandshake {
+            code: "ABCD-EFGH".into(),
+            request_id: "request-1".into(),
+            connection_id: "connection-1".into(),
+        };
+        let encoded = serde_json::to_string(&handshake).unwrap();
+        assert!(encoded.contains("requestId"));
+        assert!(encoded.contains("connectionId"));
+        assert_eq!(
+            serde_json::from_str::<StreamHandshake>(&encoded)
+                .unwrap()
+                .request_id,
+            "request-1"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires unrestricted OS network monitor access"]
+    async fn local_quic_stream_authenticates_and_moves_bytes_both_ways() {
+        let host = Endpoint::builder(presets::Minimal)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let guest = Endpoint::builder(presets::Minimal)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let host_addr = host.addr();
+        assert!(host_addr.ip_addrs().next().is_some());
+
+        let host_task = tokio::spawn({
+            let host = host.clone();
+            async move {
+                let connection = host.accept().await.unwrap().await.unwrap();
+                let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+                let handshake = read_handshake(&mut recv).await.unwrap();
+                assert_eq!(handshake.code, "TEST-ROOM");
+                assert_eq!(handshake.request_id, "request-1");
+                send.write_all(&[READY_BYTE]).await.unwrap();
+                let mut payload = [0_u8; 4];
+                recv.read_exact(&mut payload).await.unwrap();
+                assert_eq!(&payload, b"ping");
+                send.write_all(b"pong").await.unwrap();
+                finish_send_stream(&mut send).await.unwrap();
+                connection.closed().await;
+            }
+        });
+
+        let handshake = StreamHandshake {
+            code: "TEST-ROOM".into(),
+            request_id: "request-1".into(),
+            connection_id: "connection-1".into(),
+        };
+        let (connection, mut send, mut recv, status) =
+            open_stream(&guest, host_addr, &handshake).await.unwrap();
+        assert!(status.direct);
+        send.write_all(b"ping").await.unwrap();
+        send.finish().unwrap();
+        assert_eq!(recv.read_to_end(4).await.unwrap(), b"pong");
+        connection.close(0_u32.into(), b"test complete");
+        host_task.await.unwrap();
+        host.close().await;
+        guest.close().await;
+    }
+}

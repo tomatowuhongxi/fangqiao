@@ -26,6 +26,7 @@ export type RoomCreated = {
   expiresAt: number;
   targetPort: number;
   relayUrl: string;
+  p2pAvailable: boolean;
 };
 
 export type RoomJoined = {
@@ -36,6 +37,7 @@ export type RoomJoined = {
   expiresAt: number;
   relayUrl: string;
   usedInviteRelay: boolean;
+  p2pAvailable: boolean;
 };
 
 export type RelayHealth = {
@@ -106,6 +108,8 @@ export type SessionEvent = {
     | "join-pending"
     | "game-connecting"
     | "game-connected"
+    | "transport-fallback"
+    | "transport-changed"
     | "game-disconnected"
     | "room-expired"
     | "room-closed"

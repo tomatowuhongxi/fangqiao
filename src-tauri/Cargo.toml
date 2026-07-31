@@ -1,6 +1,6 @@
 [package]
 name = "fangqiao"
-version = "0.3.3"
+version = "0.4.0"
 description = "跨平台 Java 版联机桥接器"
 authors = ["Fangqiao Contributors"]
 edition = "2021"
@@ -21,6 +21,7 @@ flate2 = "1"
 getrandom = "0.3"
 hkdf = "0.12"
 if-addrs = "0.14"
+iroh = "1.0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -34,3 +35,10 @@ tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 uuid = { version = "1", features = ["v4"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
+
+# `wmi 0.18.4` declares independent broad ranges for `windows` and
+# `windows-core`. In a Tauri + Iroh graph Cargo can select different
+# generations for the two crates, which does not compile on Windows. Keep the
+# upstream source locally with both dependencies pinned to the same generation.
+[patch.crates-io]
+wmi = { path = "vendor/wmi" }

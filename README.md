@@ -2,7 +2,7 @@
 
 方桥是一个面向 Minecraft Java 版的跨平台联机桥接器。它让房主把“对局域网开放”的世界通过加密中继分享给朋友，无需修改路由器端口，也不要求参与者使用相同的桌面操作系统。
 
-当前版本：`v0.3.3 本机回程加速版`
+当前版本：`v0.4.0 UDP/QUIC 点对点版`
 
 ## 已实现
 
@@ -19,6 +19,9 @@
 - 应用内下载、SHA-256 校验并安装官方 `cloudflared`，无需 Homebrew、管理员权限或修改 PATH
 - 基于 Cloudflare Quick Tunnel 的免费临时公网 `wss://` 地址，无需部署 Durable Objects
 - Quick Tunnel 只作为好友的公网入口；房主控制与游戏流量直接连接本机中继，避免数据进入房主后再次绕行 Cloudflare
+- 游戏数据优先使用 UDP/QUIC、NAT 打洞和点对点直连，避免 TCP 套 WebSocket/TCP 在丢包时产生队头阻塞
+- 点对点失败时自动使用加密 QUIC 中继，再失败则兼容回退到原有 Cloudflare WebSocket 中继
+- 界面显示当前为点对点直连、QUIC 中继或 WebSocket 回退，并报告 QUIC 路径 RTT
 - Minecraft 1.20.1 登录阶段约有 600 tick（正常 20 TPS 下约 30 秒）的超时窗口；方桥正常建流目标为 1 秒内，故障恢复上限为 18 秒，并在好友端显示实际配对耗时
 - 等待 Cloudflare 边缘节点真正注册并自动重试公网连接，失败时关闭并清除失效临时地址
 - 将“免费隧道组件已安装”和“公网中继已在线”显示为不同状态
@@ -94,7 +97,7 @@ FANGQIAO_RELAY_HOST=0.0.0.0 FANGQIAO_RELAY_PORT=8787 npm run relay
 
 ### 3. 朋友加入
 
-1. 双方都升级到 v0.3.3。打开方桥并粘贴完整的跨设备连接码；免费远程码形如 `ABCD-EFGH@wss://随机名称.trycloudflare.com`。
+1. 双方都升级到 v0.4.0。打开方桥并粘贴完整的跨设备连接码；免费远程码形如 `ABCD-EFGH@wss://随机名称.trycloudflare.com`。
 2. 等待房主批准。
 3. 方桥显示本地地址后，在 Minecraft 的“多人游戏 → 直接连接”中输入该地址，例如 `127.0.0.1:53142`。
 
@@ -157,6 +160,8 @@ v0.2.3 及更早版本没有更新器，因此朋友需要手动安装 v0.3.0 �
 开始，方桥会在启动后自动检查，并允许在“设置 → 应用更新”中下载安装。
 v0.3.2 起，更新检查会自动使用系统 HTTP/HTTPS 代理，并在代理不可用时尝试直连。
 v0.3.3 起，免费远程房间的房主使用本机回程，好友仍使用邀请码中的公网入口。
+v0.4.0 起，Cloudflare 主要负责邀请码与兼容回退；游戏流量会优先通过 UDP/QUIC
+打洞直连。双方会在点对点连接时互相看到公网 IP，这是 P2P 联机的正常属性。
 
 更新清单和签名包由免费的静态 Vercel 项目托管：
 
@@ -195,35 +200,36 @@ GitHub Actions 下载 Windows 构建产物后，可将签名安装包加入更�
 ```bash
 npm run update:prepare -- \
   --target windows-x86_64 \
-  --artifact "work/windows-v0.3.3/Fangqiao_0.3.3_windows_x64-setup.exe" \
-  --signature "work/windows-v0.3.3/Fangqiao_0.3.3_windows_x64-setup.exe.sig" \
+  --artifact "work/windows-v0.4.0/Fangqiao_0.4.0_windows_x64-setup.exe" \
+  --signature "work/windows-v0.4.0/Fangqiao_0.4.0_windows_x64-setup.exe.sig" \
   --notes "本次更新说明"
 ```
 
 ## 架构
 
 ```text
-房主 Minecraft
-      │ 127.0.0.1:局域网端口
-      ▼
-房主方桥 ── 本机 WebSocket ── 房主内置中继 ── Cloudflare 公网入口 ── 朋友方桥
-                                                                    │
-                                                                    ▼
-                                                        127.0.0.1:临时端口
-                                                                    │
-                                                                    ▼
-                                                            朋友 Minecraft
+房主 Minecraft ← TCP 本机 → 房主方桥
+                              ▲
+                              │ UDP/QUIC 点对点直连（首选）
+                              │ 免费 QUIC 中继（自动兜底）
+                              │ Cloudflare WebSocket（兼容回退）
+                              ▼
+朋友 Minecraft ← TCP 本机 → 朋友方桥
+
+邀请码与批准信令 ── Cloudflare Quick Tunnel / 自定义中继
 ```
 
-中继只负责房间信令与密文转发。加入双方通过 X25519 计算共享秘密，再使用房间上下文经 HKDF-SHA256 派生会话密钥。每个数据帧使用独立随机 nonce 和 AES-256-GCM 认证加密。
+QUIC 使用 TLS 1.3 验证双方临时设备身份并加密游戏流量。WebSocket 回退仍通过
+X25519 计算共享秘密，再使用房间上下文经 HKDF-SHA256 派生会话密钥；每个回退数据帧
+使用独立随机 nonce 和 AES-256-GCM 认证加密。
 
 ## MVP 限制
 
 - 当前随附的是 Apple Silicon macOS 开发构建，尚未使用 Apple Developer ID 签名或公证；macOS 对本地网络授权的身份追踪可能不如正式签名稳定。
-- v0.3.3 发布流程同时生成 macOS Apple Silicon 与 Windows x64 签名更新包；Linux 和 Intel Mac 仍需在对应构建环境产出并上传。
+- v0.4.0 发布流程同时生成 macOS Apple Silicon 与 Windows x64 签名更新包；Linux 和 Intel Mac 仍需在对应构建环境产出并上传。
 - 免费异地联机依赖 Cloudflare Quick Tunnel，地址是临时的，结束房间或退出方桥后失效。
 - 中继目前保存在内存中，服务重启会结束全部房间。
-- 异地流量仍需经过房主的 Cloudflare 公网入口，但房主端已经取消重复公网回绕；尚未加入 NAT 穿透或 P2P 直连。
+- 某些严格 NAT、校园网或封锁 UDP 的网络无法打洞，会自动回退中继；免费 QUIC 中继没有 SLA，界面会明确显示未能直连。
 - 房间码约 40 bit 随机性，并有房主批准；正式公网服务还应加入速率限制、滥用防护和可观测性。
 - 不支持基岩版，也不负责跨 Minecraft 协议版本或模组转换。
 - 睡眠、切换网络或系统防火墙可能中断现有会话，MVP 尚未实现自动重连。

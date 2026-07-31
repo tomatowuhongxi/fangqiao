@@ -21,10 +21,10 @@ jobs:
 
     steps:
       - name: 检出源码
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: 安装 Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -131,7 +131,7 @@ jobs:
           Get-ChildItem $output -File | Format-Table Name, Length
 
       - name: 上传工作流产物
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Fangqiao-Windows-x64-v${{ steps.version.outputs.value }}
           path: out/windows/*

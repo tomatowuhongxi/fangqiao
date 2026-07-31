@@ -21,6 +21,7 @@ type JoinedViewProps = {
   ending: boolean;
   gameConnecting: boolean;
   gameConnected: boolean;
+  gameStatusMessage: string;
   relayState: RelayConnectionState;
   relayLatencyMs?: number;
   minecraftDiagnosis?: MinecraftDiagnosis;
@@ -37,6 +38,7 @@ export function JoinedView({
   ending,
   gameConnecting,
   gameConnected,
+  gameStatusMessage,
   relayState,
   relayLatencyMs,
   minecraftDiagnosis,
@@ -109,9 +111,9 @@ export function JoinedView({
             {handshakeFailed
               ? "网络已到达房主世界，但 Forge 拒绝了另一端的客户端环境。请按下方建议同步完整实例。"
               : gameConnected
-                ? `双向流量正在通过加密中继发送到 ${joined.hostNickname} 的世界。`
+                ? gameStatusMessage
                 : gameConnecting
-                  ? "方桥正在连接房主世界；网络波动时会在 18 秒内自动重试三次。"
+                  ? "方桥正在连接房主世界；正常目标为 1 秒内，网络波动时会在 18 秒内自动重试三次。"
               : "保持方桥运行，然后使用上面的地址进入服务器。"}
           </p>
         </div>

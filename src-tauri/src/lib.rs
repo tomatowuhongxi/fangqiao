@@ -42,8 +42,12 @@ type SharedKeys = Arc<Mutex<HashMap<String, [u8; 32]>>>;
 
 const RELAY_MESSAGE_LIMIT: usize = 2 * 1024 * 1024;
 const CONTROL_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+// Vanilla/Forge 1.20.1 allows 600 server ticks (about 30 seconds at 20 TPS)
+// for login. Keep Fangqiao's complete recovery window below that budget while
+// making the normal first attempt immediate.
 const STREAM_SETUP_TIMEOUT: Duration = Duration::from_secs(18);
 const STREAM_PAIR_ATTEMPTS: usize = 3;
+const STREAM_RETRY_DELAYS_MS: [u64; STREAM_PAIR_ATTEMPTS - 1] = [100, 250];
 
 #[derive(Default)]
 struct AppState {
@@ -2047,6 +2051,7 @@ async fn run_guest_listener(
                                 ),
                                 connection_id: Some(connection_id.clone()),
                             });
+                            let setup_started = Instant::now();
                             let log_snapshot = minecraft_log_snapshot();
                             let (ready_tx, mut ready_rx) = oneshot::channel();
                             let stream = run_encrypted_stream(
@@ -2067,9 +2072,10 @@ async fn run_guest_listener(
                                             kind: "game-connected".into(),
                                             request_id: Some(request_for_stream.clone()),
                                             nickname: None,
-                                            message: Some(
-                                                "Minecraft 双向数据流已配对并开始转发。".into(),
-                                            ),
+                                            message: Some(format!(
+                                                "Minecraft 双向数据流已在 {} ms 内配对并开始转发。",
+                                                setup_started.elapsed().as_millis()
+                                            )),
                                             connection_id: Some(connection_id.clone()),
                                         });
                                     }
@@ -2141,7 +2147,10 @@ async fn open_paired_relay_stream(
             Err(error) => {
                 last_error = error;
                 if attempt < STREAM_PAIR_ATTEMPTS {
-                    tokio::time::sleep(Duration::from_millis(250 * attempt as u64)).await;
+                    tokio::time::sleep(Duration::from_millis(
+                        STREAM_RETRY_DELAYS_MS[attempt - 1],
+                    ))
+                    .await;
                 }
                 continue;
             }
@@ -2191,7 +2200,10 @@ async fn open_paired_relay_stream(
             break;
         }
         if attempt < STREAM_PAIR_ATTEMPTS {
-            tokio::time::sleep(Duration::from_millis(250 * attempt as u64)).await;
+            tokio::time::sleep(Duration::from_millis(
+                STREAM_RETRY_DELAYS_MS[attempt - 1],
+            ))
+            .await;
         }
     }
 
@@ -2733,6 +2745,13 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
         assert_eq!(config.max_frame_size, Some(RELAY_MESSAGE_LIMIT));
     }
 
+    #[test]
+    fn stream_recovery_stays_inside_minecraft_login_budget() {
+        let minecraft_login_budget = Duration::from_secs(30);
+        assert!(STREAM_SETUP_TIMEOUT < minecraft_login_budget);
+        assert_eq!(STREAM_RETRY_DELAYS_MS, [100, 250]);
+    }
+
     async fn connected_tcp_pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -2756,12 +2775,14 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
     }
 
     #[tokio::test]
-    async fn encrypted_bridge_pairs_local_host_and_remote_guest_routes() {
+    async fn encrypted_bridge_pairs_host_and_guest_routes() {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let relay_task = tokio::spawn(relay::serve(listener));
         let host_relay_url = format!("ws://127.0.0.1:{port}");
-        let guest_relay_url = format!("ws://localhost:{port}");
+        // Keep the loopback family explicit: Windows may resolve `localhost`
+        // to ::1 while this test relay intentionally listens on IPv4 only.
+        let guest_relay_url = format!("ws://127.0.0.1:{port}");
         let host_control_url = format!("{host_relay_url}/control");
         let guest_control_url = format!("{guest_relay_url}/control");
 

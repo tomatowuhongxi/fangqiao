@@ -19,6 +19,7 @@
 - 应用内下载、SHA-256 校验并安装官方 `cloudflared`，无需 Homebrew、管理员权限或修改 PATH
 - 基于 Cloudflare Quick Tunnel 的免费临时公网 `wss://` 地址，无需部署 Durable Objects
 - Quick Tunnel 只作为好友的公网入口；房主控制与游戏流量直接连接本机中继，避免数据进入房主后再次绕行 Cloudflare
+- Minecraft 1.20.1 登录阶段约有 600 tick（正常 20 TPS 下约 30 秒）的超时窗口；方桥正常建流目标为 1 秒内，故障恢复上限为 18 秒，并在好友端显示实际配对耗时
 - 等待 Cloudflare 边缘节点真正注册并自动重试公网连接，失败时关闭并清除失效临时地址
 - 将“免费隧道组件已安装”和“公网中继已在线”显示为不同状态
 - 可选的自定义公网 `wss://` 中继

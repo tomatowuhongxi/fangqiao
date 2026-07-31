@@ -478,10 +478,14 @@ function App() {
       if (event.kind === "game-connecting") {
         setGameConnecting(true);
         setGameConnected(false);
+        setRelayMessage(
+          event.message || "Minecraft 已连接本地端口，正在配对远端数据流。",
+        );
       }
       if (event.kind === "game-connected") {
         setGameConnecting(false);
         setGameConnected(true);
+        setRelayMessage(event.message || "Minecraft 数据流已接通。");
       }
       if (event.kind === "game-disconnected") {
         setGameConnecting(false);
@@ -856,6 +860,7 @@ function App() {
         ending={ending}
         gameConnecting={gameConnecting}
         gameConnected={gameConnected}
+        gameStatusMessage={relayMessage}
         relayState={relayState}
         relayLatencyMs={relayLatencyMs}
         minecraftDiagnosis={minecraftDiagnosis}

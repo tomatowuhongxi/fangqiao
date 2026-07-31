@@ -598,6 +598,7 @@ function App() {
         targetPort: selectedWorld.port,
         ttlMinutes,
         relayUrl: activeRelayUrl,
+        hostRelayUrl: isQuickRemote ? LOCAL_RELAY_URL : undefined,
       });
       setRoom(created);
       setPendingGuests([]);

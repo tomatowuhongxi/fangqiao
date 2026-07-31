@@ -91,6 +91,7 @@ struct CreateRoomInput {
     target_port: u16,
     ttl_minutes: u32,
     relay_url: String,
+    host_relay_url: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -99,6 +100,7 @@ struct RoomCreated {
     code: String,
     share_code: String,
     share_relay_url: String,
+    host_relay_url: String,
     relay_scope: String,
     expires_at: u64,
     target_port: u16,
@@ -321,9 +323,23 @@ fn relay_endpoint(base: &str, path: &str) -> Result<String, String> {
 
 fn is_loopback_relay(relay_url: &str) -> bool {
     let normalized = relay_url.trim().trim_end_matches('/').to_lowercase();
-    normalized.starts_with("ws://127.0.0.1:")
-        || normalized.starts_with("ws://localhost:")
-        || normalized.starts_with("ws://[::1]:")
+    let Some(authority) = normalized.strip_prefix("ws://") else {
+        return false;
+    };
+    let authority = authority.split('/').next().unwrap_or_default();
+    if authority.contains('@') {
+        return false;
+    }
+    if let Some(ipv6) = authority.strip_prefix('[') {
+        let Some((host, port)) = ipv6.split_once("]:") else {
+            return false;
+        };
+        return host == "::1" && port.parse::<u16>().is_ok();
+    }
+    let Some((host, port)) = authority.rsplit_once(':') else {
+        return false;
+    };
+    matches!(host, "127.0.0.1" | "localhost") && port.parse::<u16>().is_ok()
 }
 
 fn cloudflared_asset_name(os: &str, arch: &str) -> Result<&'static str, String> {
@@ -776,6 +792,22 @@ fn share_target(relay_url: &str, lan_ip: Option<Ipv4Addr>) -> (String, String) {
         return (normalized, "local".into());
     }
     (normalized, "public".into())
+}
+
+fn host_relay_target(relay_url: &str, host_relay_url: Option<&str>) -> Result<String, String> {
+    let host_override = host_relay_url
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let normalized = host_override
+        .unwrap_or(relay_url)
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+    relay_endpoint(&normalized, "/control")?;
+    if host_override.is_some() && !is_loopback_relay(&normalized) {
+        return Err("房主回程地址只能使用本机中继。".to_string());
+    }
+    Ok(normalized)
 }
 
 fn format_share_code(code: &str, share_relay_url: &str) -> String {
@@ -1476,7 +1508,8 @@ async fn create_room(
     end_current_session(&state).await;
     let secret_bytes = random_secret()?;
     let public_key = public_key_base64(secret_bytes);
-    let control_url = relay_endpoint(&input.relay_url, "/control")?;
+    let host_relay_url = host_relay_target(&input.relay_url, input.host_relay_url.as_deref())?;
+    let control_url = relay_endpoint(&host_relay_url, "/control")?;
     let mut socket = connect_relay_socket(&control_url, Duration::from_secs(8))
         .await
         .map_err(|error| format!("无法连接中继服务：{error}"))?;
@@ -1520,7 +1553,7 @@ async fn create_room(
         socket,
         command_rx,
         cancel_rx,
-        input.relay_url.clone(),
+        host_relay_url.clone(),
         code.clone(),
         input.target_port,
         secret_bytes,
@@ -1536,6 +1569,7 @@ async fn create_room(
         code,
         share_code,
         share_relay_url,
+        host_relay_url,
         relay_scope,
         expires_at,
         target_port: input.target_port,
@@ -2722,14 +2756,16 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
     }
 
     #[tokio::test]
-    async fn encrypted_bridge_forwards_bidirectional_game_traffic() {
+    async fn encrypted_bridge_pairs_local_host_and_remote_guest_routes() {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let relay_task = tokio::spawn(relay::serve(listener));
-        let relay_url = format!("ws://127.0.0.1:{port}");
-        let control_url = format!("{relay_url}/control");
+        let host_relay_url = format!("ws://127.0.0.1:{port}");
+        let guest_relay_url = format!("ws://localhost:{port}");
+        let host_control_url = format!("{host_relay_url}/control");
+        let guest_control_url = format!("{guest_relay_url}/control");
 
-        let mut host = connect_relay_socket(&control_url, Duration::from_secs(2))
+        let mut host = connect_relay_socket(&host_control_url, Duration::from_secs(2))
             .await
             .unwrap();
         send_json(
@@ -2746,7 +2782,7 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
         let created = next_json(&mut host).await.unwrap();
         let code = created["code"].as_str().unwrap().to_string();
 
-        let mut guest = connect_relay_socket(&control_url, Duration::from_secs(2))
+        let mut guest = connect_relay_socket(&guest_control_url, Duration::from_secs(2))
             .await
             .unwrap();
         send_json(
@@ -2787,7 +2823,7 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
         let connection_id = "bridge-round-trip".to_string();
         let (guest_ready_tx, guest_ready_rx) = oneshot::channel();
 
-        let guest_relay = relay_url.clone();
+        let guest_relay = guest_relay_url.clone();
         let guest_code = code.clone();
         let guest_request = request_id.clone();
         let guest_connection = connection_id.clone();
@@ -2811,7 +2847,7 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
             .unwrap();
         assert_eq!(stream_requested["type"], "stream_requested");
 
-        let host_relay = relay_url.clone();
+        let host_relay = host_relay_url.clone();
         let host_code = code.clone();
         let host_request = request_id.clone();
         let host_connection = connection_id.clone();
@@ -2889,6 +2925,44 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
             format_share_code("ABCD-EFGH", &relay),
             "ABCD-EFGH@192.168.1.23:8787"
         );
+    }
+
+    #[test]
+    fn keeps_public_invite_while_host_uses_local_return() {
+        let public_relay = "wss://gentle-bridge.trycloudflare.com";
+        let host_relay = host_relay_target(public_relay, Some("ws://127.0.0.1:8787/"))
+            .expect("local host return should be accepted");
+        let (share_relay, scope) = share_target(public_relay, None);
+
+        assert_eq!(host_relay, "ws://127.0.0.1:8787");
+        assert_eq!(share_relay, public_relay);
+        assert_eq!(scope, "public");
+        assert_eq!(
+            format_share_code("ABCD-EFGH", &share_relay),
+            "ABCD-EFGH@wss://gentle-bridge.trycloudflare.com"
+        );
+    }
+
+    #[test]
+    fn rejects_non_local_host_return_override() {
+        let error = host_relay_target(
+            "wss://gentle-bridge.trycloudflare.com",
+            Some("wss://another-relay.example.com"),
+        )
+        .unwrap_err();
+        assert!(error.contains("只能使用本机中继"));
+
+        assert!(host_relay_target(
+            "wss://gentle-bridge.trycloudflare.com",
+            Some("ws://localhost:8787@another-relay.example.com"),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn preserves_existing_relay_route_without_override() {
+        let relay = "wss://relay.example.com";
+        assert_eq!(host_relay_target(relay, None).unwrap(), relay);
     }
 
     #[test]

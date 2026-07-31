@@ -21,6 +21,7 @@ export type RoomCreated = {
   code: string;
   shareCode: string;
   shareRelayUrl: string;
+  hostRelayUrl: string;
   relayScope: "lan" | "local" | "public";
   expiresAt: number;
   targetPort: number;

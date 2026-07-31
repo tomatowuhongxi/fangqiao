@@ -2,7 +2,7 @@
 
 方桥是一个面向 Minecraft Java 版的跨平台联机桥接器。它让房主把“对局域网开放”的世界通过加密中继分享给朋友，无需修改路由器端口，也不要求参与者使用相同的桌面操作系统。
 
-当前版本：`v0.3.2 更新代理修复版`
+当前版本：`v0.3.3 本机回程加速版`
 
 ## 已实现
 
@@ -18,6 +18,7 @@
 - “同一局域网 / 远程联机”模式切换
 - 应用内下载、SHA-256 校验并安装官方 `cloudflared`，无需 Homebrew、管理员权限或修改 PATH
 - 基于 Cloudflare Quick Tunnel 的免费临时公网 `wss://` 地址，无需部署 Durable Objects
+- Quick Tunnel 只作为好友的公网入口；房主控制与游戏流量直接连接本机中继，避免数据进入房主后再次绕行 Cloudflare
 - 等待 Cloudflare 边缘节点真正注册并自动重试公网连接，失败时关闭并清除失效临时地址
 - 将“免费隧道组件已安装”和“公网中继已在线”显示为不同状态
 - 可选的自定义公网 `wss://` 中继
@@ -92,7 +93,7 @@ FANGQIAO_RELAY_HOST=0.0.0.0 FANGQIAO_RELAY_PORT=8787 npm run relay
 
 ### 3. 朋友加入
 
-1. 双方都升级到 v0.3.2。打开方桥并粘贴完整的跨设备连接码；免费远程码形如 `ABCD-EFGH@wss://随机名称.trycloudflare.com`。
+1. 双方都升级到 v0.3.3。打开方桥并粘贴完整的跨设备连接码；免费远程码形如 `ABCD-EFGH@wss://随机名称.trycloudflare.com`。
 2. 等待房主批准。
 3. 方桥显示本地地址后，在 Minecraft 的“多人游戏 → 直接连接”中输入该地址，例如 `127.0.0.1:53142`。
 
@@ -154,6 +155,7 @@ macOS Apple Silicon 应用：
 v0.2.3 及更早版本没有更新器，因此朋友需要手动安装 v0.3.0 一次。从 v0.3.1
 开始，方桥会在启动后自动检查，并允许在“设置 → 应用更新”中下载安装。
 v0.3.2 起，更新检查会自动使用系统 HTTP/HTTPS 代理，并在代理不可用时尝试直连。
+v0.3.3 起，免费远程房间的房主使用本机回程，好友仍使用邀请码中的公网入口。
 
 更新清单和签名包由免费的静态 Vercel 项目托管：
 
@@ -192,8 +194,8 @@ GitHub Actions 下载 Windows 构建产物后，可将签名安装包加入更�
 ```bash
 npm run update:prepare -- \
   --target windows-x86_64 \
-  --artifact "work/windows-v0.3.2/Fangqiao_0.3.2_windows_x64-setup.exe" \
-  --signature "work/windows-v0.3.2/Fangqiao_0.3.2_windows_x64-setup.exe.sig" \
+  --artifact "work/windows-v0.3.3/Fangqiao_0.3.3_windows_x64-setup.exe" \
+  --signature "work/windows-v0.3.3/Fangqiao_0.3.3_windows_x64-setup.exe.sig" \
   --notes "本次更新说明"
 ```
 
@@ -203,7 +205,7 @@ npm run update:prepare -- \
 房主 Minecraft
       │ 127.0.0.1:局域网端口
       ▼
-房主方桥 ── AES-256-GCM 密文 ── 中继服务 ── AES-256-GCM 密文 ── 朋友方桥
+房主方桥 ── 本机 WebSocket ── 房主内置中继 ── Cloudflare 公网入口 ── 朋友方桥
                                                                     │
                                                                     ▼
                                                         127.0.0.1:临时端口
@@ -217,10 +219,10 @@ npm run update:prepare -- \
 ## MVP 限制
 
 - 当前随附的是 Apple Silicon macOS 开发构建，尚未使用 Apple Developer ID 签名或公证；macOS 对本地网络授权的身份追踪可能不如正式签名稳定。
-- v0.3.2 发布流程同时生成 macOS Apple Silicon 与 Windows x64 签名更新包；Linux 和 Intel Mac 仍需在对应构建环境产出并上传。
+- v0.3.3 发布流程同时生成 macOS Apple Silicon 与 Windows x64 签名更新包；Linux 和 Intel Mac 仍需在对应构建环境产出并上传。
 - 免费异地联机依赖 Cloudflare Quick Tunnel，地址是临时的，结束房间或退出方桥后失效。
 - 中继目前保存在内存中，服务重启会结束全部房间。
-- 目前流量都经中继传输，尚未加入 NAT 穿透或 P2P 直连。
+- 异地流量仍需经过房主的 Cloudflare 公网入口，但房主端已经取消重复公网回绕；尚未加入 NAT 穿透或 P2P 直连。
 - 房间码约 40 bit 随机性，并有房主批准；正式公网服务还应加入速率限制、滥用防护和可观测性。
 - 不支持基岩版，也不负责跨 Minecraft 协议版本或模组转换。
 - 睡眠、切换网络或系统防火墙可能中断现有会话，MVP 尚未实现自动重连。

@@ -13,6 +13,7 @@ pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 pub(crate) const ACK_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const FALLBACK_BUDGET: Duration = Duration::from_secs(6);
 const DIRECT_PATH_WAIT: Duration = Duration::from_millis(1200);
+const GRACEFUL_FINISH_TIMEOUT: Duration = Duration::from_secs(2);
 const HANDSHAKE_LIMIT: usize = 4096;
 pub(crate) const READY_BYTE: u8 = 0x51;
 
@@ -130,8 +131,7 @@ pub(crate) async fn bridge_tcp(
         tokio::io::copy(&mut tcp_read, &mut send)
             .await
             .map_err(|error| format!("向 UDP/QUIC 通道发送游戏数据失败：{error}"))?;
-        send.finish()
-            .map_err(|error| format!("结束 UDP/QUIC 发送流失败：{error}"))
+        finish_send_stream(&mut send).await
     };
     let download = async {
         tokio::io::copy(&mut recv, &mut tcp_write)
@@ -144,6 +144,15 @@ pub(crate) async fn bridge_tcp(
     };
 
     tokio::try_join!(upload, download)?;
+    Ok(())
+}
+
+async fn finish_send_stream(send: &mut SendStream) -> Result<(), String> {
+    send.finish()
+        .map_err(|error| format!("结束 UDP/QUIC 发送流失败：{error}"))?;
+    // finish() only queues the QUIC FIN. Keep the connection alive briefly so
+    // the peer can acknowledge every buffered byte before Connection::close.
+    let _ = tokio::time::timeout(GRACEFUL_FINISH_TIMEOUT, send.stopped()).await;
     Ok(())
 }
 
@@ -237,7 +246,8 @@ mod tests {
                 recv.read_exact(&mut payload).await.unwrap();
                 assert_eq!(&payload, b"ping");
                 send.write_all(b"pong").await.unwrap();
-                send.finish().unwrap();
+                finish_send_stream(&mut send).await.unwrap();
+                connection.closed().await;
             }
         });
 

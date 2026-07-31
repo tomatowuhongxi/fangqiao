@@ -28,6 +28,7 @@ import { JoinedView } from "./components/JoinedView";
 import { JoinView } from "./components/JoinView";
 import { RoomReadyView } from "./components/RoomReadyView";
 import { SettingsView } from "./components/SettingsView";
+import { UpdatePrompt } from "./components/UpdatePrompt";
 import type {
   AppUpdateInfo,
   AppUpdateProgress,
@@ -143,6 +144,7 @@ function App() {
   const [waiting, setWaiting] = useState(false);
   const [ending, setEnding] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [gameConnecting, setGameConnecting] = useState(false);
   const [gameConnected, setGameConnected] = useState(false);
   const [minecraftDiagnosis, setMinecraftDiagnosis] =
     useState<MinecraftDiagnosis>();
@@ -152,6 +154,7 @@ function App() {
     useState<RelayConnectionState>("checking");
   const [relayMessage, setRelayMessage] = useState("正在启动内置中继…");
   const [embeddedRelay, setEmbeddedRelay] = useState(true);
+  const [relayLatencyMs, setRelayLatencyMs] = useState<number>();
   const [history, setHistory] = useState<HistoryItem[]>(loadHistory);
   const [updateState, setUpdateState] =
     useState<AppUpdateState>("checking");
@@ -232,15 +235,18 @@ function App() {
 
   const verifyRelayAt = useCallback(async (url: string) => {
     setRelayState("checking");
+    setRelayLatencyMs(undefined);
     setRelayMessage("正在检查中继连接…");
     try {
       const health = await checkRelay(url);
       setRelayState(health.online ? "online" : "offline");
       setRelayMessage(health.message);
       setEmbeddedRelay(health.embedded);
+      setRelayLatencyMs(health.latencyMs);
       return health.online;
     } catch (reason) {
       setRelayState("offline");
+      setRelayLatencyMs(undefined);
       setRelayMessage(String(reason));
       setEmbeddedRelay(
         url.includes("127.0.0.1") || url.includes("localhost"),
@@ -261,6 +267,7 @@ function App() {
       if (delay > 0) await wait(delay);
       const attempt = index + 1;
       setRelayState("checking");
+      setRelayLatencyMs(undefined);
       setRelayMessage(
         `公网地址已生成，正在等待 Cloudflare 就绪（${attempt}/${QUICK_RELAY_RETRY_DELAYS.length}）…`,
       );
@@ -268,9 +275,10 @@ function App() {
         const health = await checkRelay(url);
         lastMessage = health.message;
         setEmbeddedRelay(health.embedded);
+        setRelayLatencyMs(health.latencyMs);
         if (health.online) {
           setRelayState("online");
-          setRelayMessage("Cloudflare 公网隧道已连接，可以创建房间。");
+          setRelayMessage(health.message);
           return true;
         }
       } catch (reason) {
@@ -278,6 +286,7 @@ function App() {
       }
     }
     setRelayState("offline");
+    setRelayLatencyMs(undefined);
     setRelayMessage(lastMessage);
     setEmbeddedRelay(false);
     return false;
@@ -287,6 +296,7 @@ function App() {
     if (connectionMode === "remote" && remoteRelayMode === "quick") {
       if (checkingCloudflared || startingTunnel) {
         setRelayState("checking");
+        setRelayLatencyMs(undefined);
         setRelayMessage(
           startingTunnel
             ? "正在等待 Cloudflare 公网隧道完全就绪…"
@@ -294,12 +304,14 @@ function App() {
         );
       } else if (cloudflaredStatus?.installed) {
         setRelayState(cloudflaredStatus.tunnelActive ? "online" : "ready");
+        if (!cloudflaredStatus.tunnelActive) setRelayLatencyMs(undefined);
         setRelayMessage(cloudflaredStatus.tunnelActive
           ? "免费公网隧道正在运行。"
           : "免费隧道组件已安装；点击创建房间后才会连接公网。");
         setEmbeddedRelay(false);
       } else {
         setRelayState("offline");
+        setRelayLatencyMs(undefined);
         setRelayMessage("请先完成上方的一键安装，再创建免费远程房间。");
         setEmbeddedRelay(false);
       }
@@ -459,14 +471,32 @@ function App() {
         );
       }
       if (event.kind === "join-pending") setWaiting(true);
-      if (event.kind === "game-connected") setGameConnected(true);
-      if (event.kind === "game-disconnected") setGameConnected(false);
+      if (event.kind === "game-connecting") {
+        setGameConnecting(true);
+        setGameConnected(false);
+      }
+      if (event.kind === "game-connected") {
+        setGameConnecting(false);
+        setGameConnected(true);
+      }
+      if (event.kind === "game-disconnected") {
+        setGameConnecting(false);
+        setGameConnected(false);
+      }
       if (
         event.kind === "error" ||
         event.kind === "room-closed" ||
-        event.kind === "room-expired"
+        event.kind === "room-expired" ||
+        event.kind === "session-ended"
       ) {
+        setGameConnecting(false);
+        setGameConnected(false);
         setError(event.message || "连接发生错误。");
+      }
+      if (event.kind === "session-ended") {
+        setRelayState("offline");
+        setRelayLatencyMs(undefined);
+        setRelayMessage("房间控制通道已断开，请重新连接。");
       }
     }).then((dispose) => {
       unlisten = dispose;
@@ -479,6 +509,7 @@ function App() {
     void onMinecraftDiagnosis((diagnosis) => {
       setMinecraftDiagnosis(diagnosis);
       if (diagnosis.status === "error") {
+        setGameConnecting(false);
         setGameConnected(false);
         setError(
           `${diagnosis.title}：方桥网络已接通，但 Minecraft 拒绝了 Forge 握手。请返回方桥查看兼容性修复建议。`,
@@ -614,12 +645,19 @@ function App() {
       });
       setJoined(result);
       setMode("joined");
+      setGameConnecting(false);
       setGameConnected(false);
       setMinecraftDiagnosis(undefined);
       if (result.usedInviteRelay) {
         setRelayState("online");
         setRelayMessage(`已通过连接码连接 ${result.relayUrl}`);
         setEmbeddedRelay(false);
+        setRelayLatencyMs(undefined);
+        void checkRelay(result.relayUrl).then((health) => {
+          if (!health.online) return;
+          setRelayMessage(health.message);
+          setRelayLatencyMs(health.latencyMs);
+        });
       }
       addHistory({
         kind: "join",
@@ -667,6 +705,7 @@ function App() {
       setJoined(undefined);
       setPendingGuests([]);
       setConnectedGuests([]);
+      setGameConnecting(false);
       setGameConnected(false);
       setMinecraftDiagnosis(undefined);
       setCloudflaredStatus((current) =>
@@ -770,6 +809,7 @@ function App() {
         waiting={waiting}
         relayState={relayState}
         relayMessage={relayMessage}
+        relayLatencyMs={relayLatencyMs}
         embeddedRelay={embeddedRelay}
         onNicknameChange={setNickname}
         onCodeChange={setRoomCode}
@@ -788,6 +828,7 @@ function App() {
         ending={ending}
         copied={copied}
         relayState={relayState}
+        relayLatencyMs={relayLatencyMs}
         minecraftDiagnosis={minecraftDiagnosis}
         analyzingMinecraft={analyzingMinecraft}
         onCopy={() => void copyText(room.shareCode)}
@@ -808,8 +849,10 @@ function App() {
         relayUrl={joined.relayUrl}
         copied={copied}
         ending={ending}
+        gameConnecting={gameConnecting}
         gameConnected={gameConnected}
         relayState={relayState}
+        relayLatencyMs={relayLatencyMs}
         minecraftDiagnosis={minecraftDiagnosis}
         analyzingMinecraft={analyzingMinecraft}
         onCopy={() => void copyText(`127.0.0.1:${joined.localPort}`)}
@@ -838,6 +881,7 @@ function App() {
         manualPort={manualPort}
         relayState={relayState}
         relayMessage={relayMessage}
+        relayLatencyMs={relayLatencyMs}
         embeddedRelay={embeddedRelay}
         onNicknameChange={setNickname}
         onConnectionModeChange={handleConnectionModeChange}
@@ -891,6 +935,14 @@ function App() {
           />
         }
       >
+        <UpdatePrompt
+          state={updateState}
+          info={updateInfo}
+          progress={updateProgress}
+          canInstall={mode !== "room" && mode !== "joined"}
+          onInstall={() => void handleInstallUpdate()}
+          onOpenSettings={() => setPage("settings")}
+        />
         {content}
       </AppShell>
       {error && (

@@ -30,6 +30,21 @@ function nextJson(socket) {
   });
 }
 
+test("echoes small latency probes on the control channel", async (context) => {
+  const relay = createRelayServer({ port: 0 });
+  const address = await relay.start();
+  context.after(() => relay.stop());
+  const socket = await connect(`ws://127.0.0.1:${address.port}/control`);
+  context.after(() => socket.close());
+
+  socket.send(JSON.stringify({ type: "latency_probe", id: "probe-1" }));
+  const reply = await nextJson(socket);
+  assert.deepEqual(reply, {
+    type: "latency_probe_ack",
+    id: "probe-1",
+  });
+});
+
 test("creates a room and completes an approved join", async (context) => {
   const relay = createRelayServer({ port: 0 });
   const address = await relay.start();

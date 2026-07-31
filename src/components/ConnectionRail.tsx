@@ -73,7 +73,7 @@ export function ConnectionRail({
             <strong>好友</strong>
             <small>
               {stage === "joined"
-                ? "已连接到房主"
+                ? "已获房主批准"
                 : guestCount > 0
                   ? `${guestCount} 位好友已加入`
                   : "等待好友加入…"}

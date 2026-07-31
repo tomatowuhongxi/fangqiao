@@ -89,6 +89,14 @@ export function createRelayServer({ port = DEFAULT_PORT, host = "127.0.0.1", now
         return;
       }
 
+      if (message.type === "latency_probe") {
+        sendJson(socket, {
+          type: "latency_probe_ack",
+          id: message.id,
+        });
+        return;
+      }
+
       if (message.type === "create_room") {
         let code = roomCode();
         while (rooms.has(code)) code = roomCode();

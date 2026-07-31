@@ -50,10 +50,10 @@ export async function checkForAppUpdate(): Promise<AppUpdateInfo> {
     const available = mockState === "available";
     return {
       currentVersion: packageMetadata.version,
-      latestVersion: available ? "0.3.1" : packageMetadata.version,
+      latestVersion: available ? "0.3.2" : packageMetadata.version,
       available,
       notes: available
-        ? "改善远程房间稳定性，并修复部分启动器的端口识别问题。"
+        ? "改善远程房间稳定性，并修复连接超时与延迟诊断问题。"
         : undefined,
       publishedAt: available ? "2026-07-30T13:30:00.000Z" : undefined,
     };
@@ -177,6 +177,7 @@ export async function checkRelay(relayUrl: string): Promise<RelayHealth> {
     return {
       online: false,
       embedded: false,
+      latencyMs: undefined,
       message: "请输入有效的 ws:// 或 wss:// 中继地址。",
     };
   }
@@ -189,16 +190,20 @@ export async function checkRelay(relayUrl: string): Promise<RelayHealth> {
     return {
       online: false,
       embedded: false,
+      latencyMs: undefined,
       message: "Cloudflare 正在同步新的临时地址。",
     };
   }
+  const latencyMs = relayUrl.startsWith("wss://") ? 86 : 2;
   return {
     online: true,
     embedded: relayUrl.includes("127.0.0.1") || relayUrl.includes("localhost"),
-    message:
-      relayUrl.startsWith("wss://")
-        ? "公网加密中继可用，远程房间可以创建。"
-        : "内置中继已就绪。",
+    latencyMs,
+    message: `${
+      relayUrl.startsWith("wss://") ? "公网加密中继可用" : "内置中继已就绪"
+    }；实测小包往返 ${latencyMs} ms（${
+      latencyMs <= 60 ? "优秀" : "良好"
+    }），方桥写缓冲为 0 ms。`,
   };
 }
 

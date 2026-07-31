@@ -19,8 +19,10 @@ type JoinedViewProps = {
   relayUrl: string;
   copied: boolean;
   ending: boolean;
+  gameConnecting: boolean;
   gameConnected: boolean;
   relayState: RelayConnectionState;
+  relayLatencyMs?: number;
   minecraftDiagnosis?: MinecraftDiagnosis;
   analyzingMinecraft: boolean;
   onCopy: () => void;
@@ -33,8 +35,10 @@ export function JoinedView({
   relayUrl,
   copied,
   ending,
+  gameConnecting,
   gameConnected,
   relayState,
+  relayLatencyMs,
   minecraftDiagnosis,
   analyzingMinecraft,
   onCopy,
@@ -43,6 +47,7 @@ export function JoinedView({
 }: JoinedViewProps) {
   const endpoint = `127.0.0.1:${joined.localPort}`;
   const handshakeFailed = minecraftDiagnosis?.status === "error";
+  const usesQuickTunnel = joined.relayUrl.includes(".trycloudflare.com");
   return (
     <div className="screen screen--joined">
       <header className="ready-heading">
@@ -50,8 +55,8 @@ export function JoinedView({
           <Check size={34} strokeWidth={2.7} />
         </span>
         <span>
-          <h1>安全通道已建立</h1>
-          <p>在 Minecraft 的多人游戏中添加下面的本地服务器地址。</p>
+          <h1>房间授权已完成</h1>
+          <p>连接下面的地址后，方桥才会配对真正的游戏数据流。</p>
         </span>
       </header>
 
@@ -67,11 +72,15 @@ export function JoinedView({
       </section>
 
       <div
+        role="status"
+        aria-live="polite"
         className={`game-wait ${
           handshakeFailed
             ? "game-wait--error"
             : gameConnected
               ? "game-wait--connected"
+              : gameConnecting
+                ? "game-wait--connecting"
               : ""
         }`}
       >
@@ -80,6 +89,8 @@ export function JoinedView({
             <AlertTriangle size={25} />
           ) : gameConnected ? (
             <CircleCheck size={25} />
+          ) : gameConnecting ? (
+            <LoaderCircle size={25} className="is-spinning" />
           ) : (
             <MonitorUp size={25} />
           )}
@@ -89,18 +100,35 @@ export function JoinedView({
             {handshakeFailed
               ? "Minecraft 握手已失败"
               : gameConnected
-                ? "Minecraft 已连接"
+                ? "Minecraft 数据流已接通"
+                : gameConnecting
+                  ? "正在配对远端游戏流"
                 : "正在等待 Minecraft 连接"}
           </strong>
           <p>
             {handshakeFailed
               ? "网络已到达房主世界，但 Forge 拒绝了另一端的客户端环境。请按下方建议同步完整实例。"
               : gameConnected
-              ? `游戏流量正通过加密中继发送到 ${joined.hostNickname} 的世界。`
+                ? `双向流量正在通过加密中继发送到 ${joined.hostNickname} 的世界。`
+                : gameConnecting
+                  ? "方桥正在连接房主世界；网络波动时会在 18 秒内自动重试三次。"
               : "保持方桥运行，然后使用上面的地址进入服务器。"}
           </p>
         </div>
       </div>
+
+      {usesQuickTunnel && (
+        <div className="latency-notice" role="note">
+          <AlertTriangle size={20} />
+          <span>
+            <strong>免费公网隧道可能增加延迟</strong>
+            <small>
+              同机或同一 Wi-Fi 测试请使用“同一局域网”模式；远程模式会先绕行
+              Cloudflare 节点。
+            </small>
+          </span>
+        </div>
+      )}
 
       <MinecraftTroubleshooter
         diagnosis={minecraftDiagnosis}
@@ -122,6 +150,7 @@ export function JoinedView({
         localPort={joined.localPort}
         relayUrl={relayUrl}
         relayState={relayState}
+        relayLatencyMs={relayLatencyMs}
       />
     </div>
   );

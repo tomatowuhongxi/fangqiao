@@ -12,12 +12,14 @@ type DiagnosticsProps = {
   localPort?: number;
   relayUrl: string;
   relayState: RelayConnectionState;
+  relayLatencyMs?: number;
 };
 
 export function Diagnostics({
   localPort,
   relayUrl,
   relayState,
+  relayLatencyMs,
 }: DiagnosticsProps) {
   const [open, setOpen] = useState(true);
   const relayLabel = relayUrl
@@ -55,7 +57,11 @@ export function Diagnostics({
               <strong>
                 {relayLabel} ·{" "}
                 {relayState === "online"
-                  ? "在线"
+                  ? `在线${
+                      relayLatencyMs === undefined
+                        ? ""
+                        : ` · ${relayLatencyMs} ms`
+                    }`
                   : relayState === "checking"
                     ? "检查中"
                     : relayState === "ready"

@@ -41,6 +41,7 @@ type CreateViewProps = {
   manualPort: string;
   relayState: RelayConnectionState;
   relayMessage: string;
+  relayLatencyMs?: number;
   embeddedRelay: boolean;
   onNicknameChange: (value: string) => void;
   onConnectionModeChange: (mode: ConnectionMode) => void;
@@ -77,6 +78,7 @@ export function CreateView({
   manualPort,
   relayState,
   relayMessage,
+  relayLatencyMs,
   embeddedRelay,
   onNicknameChange,
   onConnectionModeChange,
@@ -485,6 +487,7 @@ export function CreateView({
             : relayUrl
         }
         relayState={relayState}
+        relayLatencyMs={relayLatencyMs}
       />
     </div>
   );

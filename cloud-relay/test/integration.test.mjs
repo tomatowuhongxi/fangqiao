@@ -110,6 +110,18 @@ test("health endpoint identifies the public relay", async () => {
   assert.equal(health.encryption, "end-to-end");
 });
 
+test("echoes small latency probes on the control channel", async (context) => {
+  const socket = await connect(`${WS_BASE}/control`);
+  context.after(() => socket.close());
+
+  socket.send(JSON.stringify({ type: "latency_probe", id: "probe-1" }));
+  const reply = await nextJson(socket);
+  assert.deepEqual(reply, {
+    type: "latency_probe_ack",
+    id: "probe-1",
+  });
+});
+
 test("creates, approves, pairs, and forwards an encrypted frame", async (context) => {
   const sockets = [];
   context.after(() => sockets.forEach((socket) => socket.close()));

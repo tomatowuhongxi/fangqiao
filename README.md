@@ -133,7 +133,7 @@ Windows 与 Linux 安装包需要分别在对应系统上构建。Tauri 的系�
 - 推送与 `package.json` 版本一致的 `v*` 标签时，会自动建立 GitHub Release。
 - 普通手动构建在未配置更新密钥时仍会生成可安装的 `setup.exe`。
 - 标签发布必须配置 `TAURI_SIGNING_PRIVATE_KEY`，并会同时生成 Tauri
-  `.nsis.zip` 更新包及 `.sig` 签名。
+  v2 可直接安装和更新的 `setup.exe` 及其 `.sig` 签名。
 
 首次配置仓库密钥：
 
@@ -183,6 +183,16 @@ npm run update:deploy
 `scripts/prepare-update.mjs` 会把当前平台合并进 `latest.json`。在 Windows 或 Linux
 机器完成构建后，分别使用相应的 Tauri 平台键和签名产物运行同一脚本，即可让三大
 系统共用同一个更新清单。
+
+GitHub Actions 下载 Windows 构建产物后，可将签名安装包加入更新清单：
+
+```bash
+npm run update:prepare -- \
+  --target windows-x86_64 \
+  --artifact "work/windows-v0.3.1/Fangqiao_0.3.1_windows_x64-setup.exe" \
+  --signature "work/windows-v0.3.1/Fangqiao_0.3.1_windows_x64-setup.exe.sig" \
+  --notes "本次更新说明"
+```
 
 ## 架构
 

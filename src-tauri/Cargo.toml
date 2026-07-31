@@ -1,6 +1,6 @@
 [package]
 name = "fangqiao"
-version = "0.3.1"
+version = "0.3.2"
 description = "跨平台 Java 版联机桥接器"
 authors = ["Fangqiao Contributors"]
 edition = "2021"

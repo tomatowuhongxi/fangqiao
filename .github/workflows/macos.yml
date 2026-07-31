@@ -1,0 +1,131 @@
+name: 构建 macOS Apple Silicon
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-macos:
+    name: macOS Apple Silicon · App
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v4
+
+      - name: 安装 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+
+      - name: 缓存 Rust 构建
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 检查版本号
+        id: version
+        run: |
+          npm run version:check
+          node -p '"value=" + require("./package.json").version' \
+            >> "$GITHUB_OUTPUT"
+
+      - name: 运行前端与中继测试
+        run: npm test
+
+      - name: 运行 Rust 测试
+        working-directory: src-tauri
+        run: cargo test --locked
+
+      - name: 检查更新签名密钥
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [[ -z "$TAURI_SIGNING_PRIVATE_KEY" ]]; then
+            echo "缺少 TAURI_SIGNING_PRIVATE_KEY 仓库密钥。" >&2
+            exit 1
+          fi
+
+      - name: 构建并签名 macOS 更新包
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          npm run tauri -- build --bundles app --ci
+
+          bundle="src-tauri/target/release/bundle/macos"
+          app="$bundle/方桥.app"
+          archive="$bundle/方桥.app.tar.gz"
+
+          codesign --force --deep --sign - "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+
+          COPYFILE_DISABLE=1 tar -czf "$archive" -C "$bundle" "方桥.app"
+          npm run tauri -- signer sign "$archive"
+
+      - name: 整理 macOS 产物
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          bundle="src-tauri/target/release/bundle/macos"
+          output="out/macos"
+          mkdir -p "$output"
+
+          installer="$output/Fangqiao_${VERSION}_macOS_Apple-Silicon.zip"
+          updater="$output/Fangqiao_${VERSION}_macos_aarch64.app.tar.gz"
+
+          ditto -c -k --sequesterRsrc --keepParent \
+            "$bundle/方桥.app" "$installer"
+          cp "$bundle/方桥.app.tar.gz" "$updater"
+          cp "$bundle/方桥.app.tar.gz.sig" "$updater.sig"
+
+          (
+            cd "$output"
+            shasum -a 256 * > "Fangqiao_${VERSION}_macOS_Apple-Silicon-SHA256.txt"
+          )
+          ls -lh "$output"
+
+      - name: 上传工作流产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: Fangqiao-macOS-Apple-Silicon-v${{ steps.version.outputs.value }}
+          path: out/macos/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 发布 GitHub Release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ github.ref_name }}"
+          title="方桥 $tag"
+          notes="修复应用更新无法读取系统代理的问题；包含 macOS Apple Silicon 与 Windows x64 安装包。"
+
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" \
+              --title "$title" \
+              --notes "$notes" \
+              --verify-tag \
+              || gh release view "$tag"
+          fi
+          gh release upload "$tag" out/macos/* --clobber

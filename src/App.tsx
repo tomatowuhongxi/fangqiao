@@ -478,6 +478,8 @@ function App() {
       if (event.kind === "game-connecting") {
         setGameConnecting(true);
         setGameConnected(false);
+        setMinecraftDiagnosis(undefined);
+        setError(undefined);
         setRelayMessage(
           event.message || "Minecraft 已连接本地端口，正在配对远端数据流。",
         );
@@ -485,6 +487,7 @@ function App() {
       if (event.kind === "game-connected") {
         setGameConnecting(false);
         setGameConnected(true);
+        setMinecraftDiagnosis(undefined);
         setRelayMessage(event.message || "Minecraft 数据流已接通。");
       }
       if (
@@ -525,9 +528,7 @@ function App() {
       if (diagnosis.status === "error") {
         setGameConnecting(false);
         setGameConnected(false);
-        setError(
-          `${diagnosis.title}：方桥网络已接通，但 Minecraft 拒绝了 Forge 握手。请返回方桥查看兼容性修复建议。`,
-        );
+        setError(`${diagnosis.title}：${diagnosis.summary}`);
       }
     }).then((dispose) => {
       unlisten = dispose;

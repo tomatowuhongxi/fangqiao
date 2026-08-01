@@ -1018,38 +1018,83 @@ fn forge_environment(log: &str) -> Option<String> {
     None
 }
 
+fn latest_log_marker(log: &str, markers: &[&str]) -> Option<usize> {
+    markers.iter().filter_map(|marker| log.rfind(marker)).max()
+}
+
 fn diagnosis_for_log(log: &str, instance_name: String) -> Option<MinecraftDiagnosis> {
     let environment = forge_environment(log);
-    if log.contains("Received empty payload on channel fml:handshake")
-        || log.contains("从客户端收到未知的自定义数据")
-        || log.contains("Unexpected custom data from client")
-    {
-        let environment_hint = environment
-            .as_deref()
-            .map(|value| format!("房主当前环境是 {value}。"))
-            .unwrap_or_default();
-        return Some(MinecraftDiagnosis {
-            status: "error".into(),
-            code: "forge-empty-handshake".into(),
-            title: "另一端的 Forge 环境不匹配".into(),
-            summary: format!(
-                "方桥网络和加密隧道已经接通，但朋友没有正确回答房主的 fml:handshake。{environment_hint}"
-            ),
-            action: "让朋友直接导入房主的完整启动器实例，并确认 Minecraft、Forge、mods、config、defaultconfigs、kubejs/scripts 完全一致；不要只零散补单个模组或依赖。".into(),
-            instance_name,
-            environment,
-            evidence: Some("Received empty payload on channel fml:handshake".into()),
-        });
+    let lowered = log.to_lowercase();
+    enum DiagnosisKind {
+        ForgeHandshake,
+        Modpack,
+        Version,
+        Timeout,
     }
 
-    let lowered = log.to_lowercase();
-    if lowered.contains("mismatched mod channel")
-        || lowered.contains("channel list is not compatible")
-        || lowered.contains("incompatible fml modded server")
-        || lowered.contains("failed to synchronize registry data")
-        || lowered.contains("incomplete set of tags")
-    {
-        return Some(MinecraftDiagnosis {
+    let candidates = [
+        latest_log_marker(
+            &lowered,
+            &[
+                "received empty payload on channel fml:handshake",
+                "从客户端收到未知的自定义数据",
+                "unexpected custom data from client",
+            ],
+        )
+        .map(|position| (position, DiagnosisKind::ForgeHandshake)),
+        latest_log_marker(
+            &lowered,
+            &[
+                "mismatched mod channel",
+                "channel list is not compatible",
+                "incompatible fml modded server",
+                "failed to synchronize registry data",
+                "incomplete set of tags",
+            ],
+        )
+        .map(|position| (position, DiagnosisKind::Modpack)),
+        latest_log_marker(
+            &lowered,
+            &["outdated client", "outdated server", "incompatible version"],
+        )
+        .map(|position| (position, DiagnosisKind::Version)),
+        latest_log_marker(
+            &lowered,
+            &[
+                "lost connection: timed out",
+                "lost connection: 连接超时",
+                "connection timed out",
+                "连接超时",
+            ],
+        )
+        .map(|position| (position, DiagnosisKind::Timeout)),
+    ];
+
+    let (_, latest) = candidates
+        .into_iter()
+        .flatten()
+        .max_by_key(|(position, _)| *position)?;
+
+    Some(match latest {
+        DiagnosisKind::ForgeHandshake => {
+            let environment_hint = environment
+                .as_deref()
+                .map(|value| format!("房主当前环境是 {value}。"))
+                .unwrap_or_default();
+            MinecraftDiagnosis {
+                status: "error".into(),
+                code: "forge-empty-handshake".into(),
+                title: "另一端的 Forge 环境不匹配".into(),
+                summary: format!(
+                    "方桥网络和加密隧道已经接通，但朋友没有正确回答房主的 fml:handshake。{environment_hint}"
+                ),
+                action: "让朋友直接导入房主的完整启动器实例，并确认 Minecraft、Forge、mods、config、defaultconfigs、kubejs/scripts 完全一致；不要只零散补单个模组或依赖。".into(),
+                instance_name,
+                environment,
+                evidence: Some("Received empty payload on channel fml:handshake".into()),
+            }
+        }
+        DiagnosisKind::Modpack => MinecraftDiagnosis {
             status: "error".into(),
             code: "modpack-mismatch".into(),
             title: "两端模组环境不一致".into(),
@@ -1058,14 +1103,8 @@ fn diagnosis_for_log(log: &str, instance_name: String) -> Option<MinecraftDiagno
             instance_name,
             environment,
             evidence: Some("Forge mod/channel registry mismatch".into()),
-        });
-    }
-
-    if lowered.contains("outdated client")
-        || lowered.contains("outdated server")
-        || lowered.contains("incompatible version")
-    {
-        return Some(MinecraftDiagnosis {
+        },
+        DiagnosisKind::Version => MinecraftDiagnosis {
             status: "error".into(),
             code: "minecraft-version-mismatch".into(),
             title: "Minecraft 版本不一致".into(),
@@ -1075,38 +1114,18 @@ fn diagnosis_for_log(log: &str, instance_name: String) -> Option<MinecraftDiagno
             instance_name,
             environment,
             evidence: Some("Minecraft protocol version mismatch".into()),
-        });
-    }
-
-    if lowered.contains("connection refused") || log.contains("连接被拒绝") {
-        return Some(MinecraftDiagnosis {
-            status: "error".into(),
-            code: "local-port-refused".into(),
-            title: "本地世界端口不可用".into(),
-            summary: "方桥无法连接房主 Minecraft 的局域网端口；通常是世界已关闭或端口已经变化。"
-                .into(),
-            action: "房主重新点击“对局域网开放”，把聊天栏显示的新端口填入方桥，再重新创建房间。"
-                .into(),
-            instance_name,
-            environment,
-            evidence: Some("Connection refused".into()),
-        });
-    }
-
-    if lowered.contains("timed out") || log.contains("连接超时") {
-        return Some(MinecraftDiagnosis {
+        },
+        DiagnosisKind::Timeout => MinecraftDiagnosis {
             status: "warning".into(),
             code: "minecraft-timeout".into(),
-            title: "Minecraft 握手超时".into(),
-            summary: "数据通道已经建立，但 Minecraft 没有在规定时间内完成登录。".into(),
-            action: "保持双方游戏和方桥运行，关闭代理软件的局域网拦截，并检查房主系统负载后重试。"
-                .into(),
+            title: "Minecraft 游戏连接超时".into(),
+            summary: "朋友已经进入世界，但游戏数据随后停止传输，并在约 30 秒后被 Minecraft 断开；这不是 Forge 握手不兼容。".into(),
+            action: "双方升级到包含快速坏路径切换的最新版方桥；测试时暂时关闭 Clash/TUN、VPN 或游戏加速器，避免它们拦截点对点 UDP。".into(),
             instance_name,
             environment,
-            evidence: Some("Connection timed out".into()),
-        });
-    }
-    None
+            evidence: Some("Player lost connection: timed out".into()),
+        },
+    })
 }
 
 fn minecraft_log_snapshot() -> Option<MinecraftLogSnapshot> {
@@ -3246,6 +3265,24 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
             Some("Minecraft 1.20.1 · Forge 47.4.21")
         );
         assert!(diagnosis.action.contains("mods"));
+    }
+
+    #[test]
+    fn diagnosis_uses_latest_connection_failure_instead_of_stale_handshake() {
+        let log = r#"
+            [16:00:00/ERROR] Received empty payload on channel fml:handshake
+            [17:03:12/INFO] Valhalla114 lost connection: 连接超时
+        "#;
+        let diagnosis = diagnosis_for_log(log, "1.20.1-Forge".into()).unwrap();
+        assert_eq!(diagnosis.code, "minecraft-timeout");
+        assert_eq!(diagnosis.status, "warning");
+        assert!(diagnosis.summary.contains("不是 Forge 握手"));
+    }
+
+    #[test]
+    fn unrelated_socks_proxy_refusal_is_not_a_world_port_failure() {
+        let log = "Can't connect to SOCKS proxy: Connection refused";
+        assert!(diagnosis_for_log(log, "1.20.1-Forge".into()).is_none());
     }
 
     #[test]

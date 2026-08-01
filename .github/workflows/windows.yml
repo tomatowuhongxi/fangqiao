@@ -153,7 +153,7 @@ jobs:
         run: |
           $tag = "${{ github.ref_name }}"
           $title = "方桥 $tag"
-          $notes = "新增 UDP/QUIC 点对点传输：游戏流量优先 NAT 打洞直连，失败时自动回退免费 QUIC 或 Cloudflare WebSocket 中继；显示实际路径与 RTT，并将最坏回退控制在 Minecraft 登录超时内；包含 macOS Apple Silicon 与 Windows x64 安装包。"
+          $notes = "修复进入世界后约 30 秒超时：QUIC 每 2 秒保活，坏直连路径 8 秒内切换备用中继，并使用保守 MTU 避免 VPN/CGNAT UDP 黑洞；修正旧日志被误报为 Minecraft 握手失败。包含 macOS Apple Silicon 与 Windows x64 安装包。"
 
           gh release view $tag 2>$null
           if ($LASTEXITCODE -ne 0) {

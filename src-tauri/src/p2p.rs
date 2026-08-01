@@ -1,6 +1,6 @@
 use futures_util::StreamExt;
 use iroh::{
-    endpoint::{presets, Connection, RecvStream, SendStream},
+    endpoint::{presets, Connection, QuicTransportConfig, RecvStream, SendStream},
     Endpoint, EndpointAddr,
 };
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,12 @@ pub(crate) const ACK_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const FALLBACK_BUDGET: Duration = Duration::from_secs(6);
 const DIRECT_PATH_WAIT: Duration = Duration::from_millis(1200);
 const GRACEFUL_FINISH_TIMEOUT: Duration = Duration::from_secs(2);
+// Minecraft disconnects an unresponsive peer after roughly 30 seconds. Keep
+// every candidate path warm and abandon a black-holed direct path early enough
+// for iroh to select its relay path before the game reaches that deadline.
+const PATH_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(2);
+const DEAD_PATH_TIMEOUT: Duration = Duration::from_secs(8);
+const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const HANDSHAKE_LIMIT: usize = 4096;
 pub(crate) const READY_BYTE: u8 = 0x51;
 
@@ -32,8 +38,26 @@ pub(crate) struct TransportStatus {
 }
 
 pub(crate) async fn create_endpoint() -> Result<Endpoint, String> {
+    let idle_timeout = CONNECTION_IDLE_TIMEOUT
+        .try_into()
+        .expect("60 seconds is a valid QUIC idle timeout");
+    let transport = QuicTransportConfig::builder()
+        .keep_alive_interval(PATH_KEEP_ALIVE_INTERVAL)
+        .default_path_keep_alive_interval(PATH_KEEP_ALIVE_INTERVAL)
+        .default_path_max_idle_timeout(DEAD_PATH_TIMEOUT)
+        .max_idle_timeout(Some(idle_timeout))
+        // A conservative fixed MTU avoids PMTU black holes seen with some VPN,
+        // CGNAT and campus-network paths. Minecraft prefers stability over the
+        // small throughput gain of larger UDP packets.
+        .initial_mtu(1200)
+        .min_mtu(1200)
+        .mtu_discovery_config(None)
+        // Driver/VPN implementations occasionally mishandle UDP GSO bursts.
+        .enable_segmentation_offload(false)
+        .build();
     let endpoint = Endpoint::builder(presets::N0)
         .alpns(vec![ALPN.to_vec()])
+        .transport_config(transport)
         .bind()
         .await
         .map_err(|error| format!("无法启动 UDP/QUIC 端点：{error}"))?;
@@ -198,6 +222,13 @@ async fn wait_for_preferred_path(connection: &Connection) -> TransportStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dead_path_recovery_precedes_minecraft_timeout() {
+        assert!(PATH_KEEP_ALIVE_INTERVAL < DEAD_PATH_TIMEOUT);
+        assert!(DEAD_PATH_TIMEOUT < Duration::from_secs(30));
+        assert!(DEAD_PATH_TIMEOUT < CONNECTION_IDLE_TIMEOUT);
+    }
 
     #[test]
     fn handshake_uses_camel_case_and_round_trips() {

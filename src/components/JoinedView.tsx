@@ -48,7 +48,7 @@ export function JoinedView({
   onAnalyzeMinecraft,
 }: JoinedViewProps) {
   const endpoint = `127.0.0.1:${joined.localPort}`;
-  const handshakeFailed = minecraftDiagnosis?.status === "error";
+  const minecraftError = minecraftDiagnosis?.status === "error";
   const usesQuickTunnel = joined.relayUrl.includes(".trycloudflare.com");
   return (
     <div className="screen screen--joined">
@@ -77,7 +77,7 @@ export function JoinedView({
         role="status"
         aria-live="polite"
         className={`game-wait ${
-          handshakeFailed
+          minecraftError
             ? "game-wait--error"
             : gameConnected
               ? "game-wait--connected"
@@ -87,7 +87,7 @@ export function JoinedView({
         }`}
       >
         <span>
-          {handshakeFailed ? (
+          {minecraftError ? (
             <AlertTriangle size={25} />
           ) : gameConnected ? (
             <CircleCheck size={25} />
@@ -99,8 +99,8 @@ export function JoinedView({
         </span>
         <div>
           <strong>
-            {handshakeFailed
-              ? "Minecraft 握手已失败"
+            {minecraftError
+              ? minecraftDiagnosis?.title || "Minecraft 连接失败"
               : gameConnected
                 ? "Minecraft 数据流已接通"
                 : gameConnecting
@@ -108,8 +108,9 @@ export function JoinedView({
                 : "正在等待 Minecraft 连接"}
           </strong>
           <p>
-            {handshakeFailed
-              ? "网络已到达房主世界，但 Forge 拒绝了另一端的客户端环境。请按下方建议同步完整实例。"
+            {minecraftError
+              ? minecraftDiagnosis?.summary ||
+                "请查看下方 Minecraft 日志诊断。"
               : gameConnected
                 ? gameStatusMessage
                 : gameConnecting

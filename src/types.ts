@@ -81,12 +81,27 @@ export type AppUpdateProgress = {
   percent?: number;
 };
 
+export type AppUpdateEnvironment = {
+  canSelfUpdate: boolean;
+  requiresRelocation: boolean;
+  currentAppPath?: string;
+  recommendedAppPath?: string;
+  reason?: string;
+};
+
+export type AppUpdateInstallStage = "verifying" | "installing";
+
 export type AppUpdateState =
   | "checking"
+  | "relocation-required"
   | "available"
   | "latest"
   | "downloading"
+  | "verifying"
+  | "installing"
+  | "relocating"
   | "restarting"
+  | "restart-required"
   | "error";
 
 export type MinecraftDiagnosis = {

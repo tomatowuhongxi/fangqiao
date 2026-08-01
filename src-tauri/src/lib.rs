@@ -2823,6 +2823,184 @@ fn platform_name() -> &'static str {
     std::env::consts::OS
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppUpdateEnvironment {
+    can_self_update: bool,
+    requires_relocation: bool,
+    current_app_path: Option<String>,
+    recommended_app_path: Option<String>,
+    reason: Option<String>,
+}
+
+#[cfg(target_os = "macos")]
+fn macos_bundle_from_executable(executable: &Path) -> Option<PathBuf> {
+    executable
+        .ancestors()
+        .find(|path| path.extension().and_then(|value| value.to_str()) == Some("app"))
+        .map(PathBuf::from)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_bundle_needs_relocation(bundle: &Path) -> bool {
+    let path = bundle.to_string_lossy();
+    path.contains("/AppTranslocation/") || bundle.starts_with("/Volumes")
+}
+
+#[cfg(target_os = "macos")]
+fn current_macos_bundle() -> Result<PathBuf, String> {
+    let executable = std::env::current_exe()
+        .map_err(|error| format!("无法确定方桥当前运行位置：{error}"))?;
+    macos_bundle_from_executable(&executable)
+        .ok_or_else(|| format!("无法从 {} 找到方桥应用包。", executable.display()))
+}
+
+#[tauri::command]
+fn app_update_environment() -> AppUpdateEnvironment {
+    #[cfg(target_os = "macos")]
+    {
+        let recommended_app_path = env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|path| path.join("Applications").join("方桥.app"))
+            .map(|path| path.display().to_string());
+
+        return match current_macos_bundle() {
+            Ok(bundle) => {
+                let requires_relocation = macos_bundle_needs_relocation(&bundle);
+                AppUpdateEnvironment {
+                    can_self_update: !requires_relocation,
+                    requires_relocation,
+                    current_app_path: Some(bundle.display().to_string()),
+                    recommended_app_path,
+                    reason: requires_relocation.then(|| {
+                        "方桥正从 macOS 的只读安全隔离位置运行，下载完成后无法替换自身。请先将方桥安装到“应用程序”文件夹。".to_string()
+                    }),
+                }
+            }
+            Err(reason) => AppUpdateEnvironment {
+                can_self_update: false,
+                requires_relocation: true,
+                current_app_path: None,
+                recommended_app_path,
+                reason: Some(reason),
+            },
+        };
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    AppUpdateEnvironment {
+        can_self_update: true,
+        requires_relocation: false,
+        current_app_path: None,
+        recommended_app_path: None,
+        reason: None,
+    }
+}
+
+#[tauri::command]
+async fn relocate_app_for_updates(app: AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let source = current_macos_bundle()?;
+        if !macos_bundle_needs_relocation(&source) {
+            return Err("方桥已经位于可更新的位置，无需再次安装。".to_string());
+        }
+
+        let home = env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| "无法确定当前用户目录。".to_string())?;
+        let applications = home.join("Applications");
+        let destination = applications.join("方桥.app");
+        let temporary = applications.join(format!(".方桥-installing-{}.app", Uuid::new_v4()));
+        let destination_for_work = destination.clone();
+
+        let app_to_launch = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+            fs::create_dir_all(&applications)
+                .map_err(|error| format!("无法创建用户应用程序文件夹：{error}"))?;
+
+            if destination_for_work.exists() {
+                let metadata = fs::symlink_metadata(&destination_for_work)
+                    .map_err(|error| format!("无法检查已安装的方桥：{error}"))?;
+                if metadata.file_type().is_symlink() {
+                    return Err(format!(
+                        "{} 是符号链接，为避免覆盖错误位置，请先移除它。",
+                        destination_for_work.display()
+                    ));
+                }
+                let verify_status = std::process::Command::new("/usr/bin/codesign")
+                    .args(["--verify", "--deep", "--strict"])
+                    .arg(&destination_for_work)
+                    .status()
+                    .map_err(|error| format!("无法验证已安装的方桥：{error}"))?;
+                if !verify_status.success() {
+                    return Err(format!(
+                        "{} 已存在但未通过完整性验证，请将它移走后重试。",
+                        destination_for_work.display()
+                    ));
+                }
+                let _ = std::process::Command::new("/usr/bin/xattr")
+                    .args(["-dr", "com.apple.quarantine"])
+                    .arg(&destination_for_work)
+                    .status();
+                return Ok(destination_for_work);
+            }
+
+            let copy_status = std::process::Command::new("/usr/bin/ditto")
+                .args(["--rsrc", "--extattr"])
+                .arg(&source)
+                .arg(&temporary)
+                .status()
+                .map_err(|error| format!("无法复制方桥应用：{error}"))?;
+            if !copy_status.success() {
+                let _ = fs::remove_dir_all(&temporary);
+                return Err(format!("复制方桥应用失败（状态 {copy_status}）。"));
+            }
+
+            let _ = std::process::Command::new("/usr/bin/xattr")
+                .args(["-dr", "com.apple.quarantine"])
+                .arg(&temporary)
+                .status();
+
+            let verify_status = std::process::Command::new("/usr/bin/codesign")
+                .args(["--verify", "--deep", "--strict"])
+                .arg(&temporary)
+                .status()
+                .map_err(|error| format!("无法验证复制后的方桥：{error}"))?;
+            if !verify_status.success() {
+                let _ = fs::remove_dir_all(&temporary);
+                return Err("复制后的方桥未通过完整性验证，已取消安装。".to_string());
+            }
+
+            fs::rename(&temporary, &destination_for_work)
+                .map_err(|error| format!("无法完成方桥安装：{error}"))?;
+            Ok(destination_for_work)
+        })
+        .await
+        .map_err(|error| format!("安装任务异常结束：{error}"))??;
+
+        let launch_status = std::process::Command::new("/usr/bin/open")
+            .arg("-n")
+            .arg(&app_to_launch)
+            .status()
+            .map_err(|error| format!("方桥已复制，但无法重新打开：{error}"))?;
+        if !launch_status.success() {
+            return Err(format!(
+                "方桥已复制到 {}，但启动失败（状态 {launch_status}）。请手动打开它。",
+                app_to_launch.display()
+            ));
+        }
+
+        app.exit(0);
+        return Ok(());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        Err("当前系统不需要移动应用即可更新。".to_string())
+    }
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_process::init())
@@ -2858,6 +3036,8 @@ pub fn run() {
             end_session,
             system_proxy_url,
             platform_name,
+            app_update_environment,
+            relocate_app_for_updates,
         ])
         .run(tauri::generate_context!())
         .expect("启动方桥失败");
@@ -2878,6 +3058,31 @@ mod tests {
             Some("http://proxy.example:8080".to_string())
         );
         assert_eq!(normalize_proxy_url("DIRECT"), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn detects_macos_update_locations() {
+        let translocated = Path::new(
+            "/private/var/folders/example/T/AppTranslocation/ABC/d/方桥.app/Contents/MacOS/fangqiao",
+        );
+        let bundle = macos_bundle_from_executable(translocated).expect("app bundle");
+        assert_eq!(
+            bundle,
+            Path::new(
+                "/private/var/folders/example/T/AppTranslocation/ABC/d/方桥.app"
+            )
+        );
+        assert!(macos_bundle_needs_relocation(&bundle));
+        assert!(macos_bundle_needs_relocation(Path::new(
+            "/Volumes/方桥/方桥.app"
+        )));
+        assert!(!macos_bundle_needs_relocation(Path::new(
+            "/Applications/方桥.app"
+        )));
+        assert!(!macos_bundle_needs_relocation(Path::new(
+            "/Users/lucky/Applications/方桥.app"
+        )));
     }
 
     #[test]

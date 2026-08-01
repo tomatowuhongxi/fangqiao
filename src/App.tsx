@@ -7,12 +7,14 @@ import {
   discoverWorlds,
   downloadAndInstallAppUpdate,
   endSession,
+  getAppUpdateEnvironment,
   getCloudflaredStatus,
   installCloudflared,
   joinRoom,
   onMinecraftDiagnosis,
   onSessionEvent,
   respondJoinRequest,
+  relocateAppForUpdates,
   relaunchAfterAppUpdate,
   startQuickTunnel,
   stopQuickTunnel,
@@ -30,6 +32,7 @@ import { RoomReadyView } from "./components/RoomReadyView";
 import { SettingsView } from "./components/SettingsView";
 import { UpdatePrompt } from "./components/UpdatePrompt";
 import type {
+  AppUpdateEnvironment,
   AppUpdateInfo,
   AppUpdateProgress,
   AppUpdateState,
@@ -159,6 +162,8 @@ function App() {
   const [updateState, setUpdateState] =
     useState<AppUpdateState>("checking");
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo>();
+  const [updateEnvironment, setUpdateEnvironment] =
+    useState<AppUpdateEnvironment>();
   const [updateProgress, setUpdateProgress] =
     useState<AppUpdateProgress>();
   const [updateMessage, setUpdateMessage] = useState(
@@ -170,16 +175,29 @@ function App() {
     setUpdateProgress(undefined);
     setUpdateMessage("正在连接方桥安全更新服务…");
     try {
-      const info = await checkForAppUpdate();
+      const [info, environment] = await Promise.all([
+        checkForAppUpdate(),
+        getAppUpdateEnvironment(),
+      ]);
       setUpdateInfo(info);
-      setUpdateState(info.available ? "available" : "latest");
+      setUpdateEnvironment(environment);
+      setUpdateState(
+        environment.requiresRelocation
+          ? "relocation-required"
+          : info.available
+            ? "available"
+            : "latest",
+      );
       const connectionMessage =
         info.connectionMode === "system-proxy"
           ? "已通过系统代理完成检查。"
           : "";
       setUpdateMessage(
-        info.available
-          ? `${connectionMessage}当前版本 v${info.currentVersion}，建议升级后再与朋友联机。`
+        environment.requiresRelocation
+          ? environment.reason ||
+            "请先将方桥安装到“应用程序”文件夹，后续才能自动更新。"
+          : info.available
+            ? `${connectionMessage}当前版本 v${info.currentVersion}，建议升级后再与朋友联机。`
           : `${connectionMessage}你和朋友使用这一版本即可继续联机。`,
       );
     } catch (reason) {
@@ -743,23 +761,60 @@ function App() {
     }
   };
 
+  const handleRestartAfterUpdate = async () => {
+    setUpdateState("restarting");
+    setUpdateMessage("新版已安装，正在关闭旧进程并重新打开方桥…");
+    try {
+      await wait(450);
+      await relaunchAfterAppUpdate();
+    } catch (reason) {
+      setUpdateState("restart-required");
+      setUpdateMessage(String(reason).replace(/^Error:\s*/, ""));
+    }
+  };
+
   const handleInstallUpdate = async () => {
     if (mode === "room" || mode === "joined") {
       setUpdateMessage("请先结束当前房间，避免更新重启时中断朋友的游戏。");
       return;
     }
+
+    if (updateEnvironment?.requiresRelocation) {
+      setUpdateState("relocating");
+      setUpdateMessage(
+        `正在把方桥安全安装到 ${updateEnvironment.recommendedAppPath || "用户应用程序文件夹"}；完成后会自动重新打开。`,
+      );
+      try {
+        await relocateAppForUpdates();
+        setUpdateState(updateInfo?.available ? "available" : "latest");
+        setUpdateMessage(
+          "方桥已安装到用户应用程序文件夹，请从那里重新打开。",
+        );
+      } catch (reason) {
+        setUpdateState("error");
+        setUpdateMessage(String(reason).replace(/^Error:\s*/, ""));
+      }
+      return;
+    }
+
     setUpdateState("downloading");
     setUpdateProgress({ downloadedBytes: 0, percent: 0 });
-    setUpdateMessage("下载完成后会自动验证签名、安装并重新启动。");
+    setUpdateMessage("正在下载更新包；随后会依次验签、安装并重新启动。");
     try {
-      await downloadAndInstallAppUpdate(setUpdateProgress);
-      setUpdateState("restarting");
-      setUpdateMessage("安全更新安装完成。");
-      await wait(650);
-      await relaunchAfterAppUpdate();
+      await downloadAndInstallAppUpdate(setUpdateProgress, (stage) => {
+        setUpdateState(stage);
+        setUpdateMessage(
+          stage === "verifying"
+            ? "下载完成，正在验证更新签名与文件完整性…"
+            : "签名验证通过，正在替换应用文件；请不要强制退出方桥…",
+        );
+      });
+      await handleRestartAfterUpdate();
     } catch (reason) {
       setUpdateState("error");
-      setUpdateMessage(String(reason).replace(/^Error:\s*/, ""));
+      setUpdateMessage(
+        `更新未完成：${String(reason).replace(/^Error:\s*/, "")}`,
+      );
     }
   };
 
@@ -807,12 +862,14 @@ function App() {
         embeddedRelay={embeddedRelay}
         updateState={updateState}
         updateInfo={updateInfo}
+        updateEnvironment={updateEnvironment}
         updateProgress={updateProgress}
         updateMessage={updateMessage}
         canInstallUpdate={mode !== "room" && mode !== "joined"}
         onRetryRelay={() => void verifyRelay()}
         onCheckUpdate={() => void handleCheckUpdate()}
         onInstallUpdate={() => void handleInstallUpdate()}
+        onRestartUpdate={() => void handleRestartAfterUpdate()}
       />
     );
   } else if (mode === "join") {
@@ -955,9 +1012,11 @@ function App() {
         <UpdatePrompt
           state={updateState}
           info={updateInfo}
+          environment={updateEnvironment}
           progress={updateProgress}
           canInstall={mode !== "room" && mode !== "joined"}
           onInstall={() => void handleInstallUpdate()}
+          onRestart={() => void handleRestartAfterUpdate()}
           onOpenSettings={() => setPage("settings")}
         />
         {content}

@@ -8,7 +8,9 @@ import {
 } from "@tauri-apps/plugin-updater";
 import packageMetadata from "../package.json";
 import type {
+  AppUpdateEnvironment,
   AppUpdateInfo,
+  AppUpdateInstallStage,
   AppUpdateProgress,
   CloudflaredStatus,
   DiscoveryResult,
@@ -93,7 +95,7 @@ export async function checkForAppUpdate(): Promise<AppUpdateInfo> {
     const available = mockState === "available";
     return {
       currentVersion: packageMetadata.version,
-      latestVersion: available ? "0.3.4" : packageMetadata.version,
+      latestVersion: available ? "0.4.4" : packageMetadata.version,
       available,
       connectionMode: mockState === "proxy" ? "system-proxy" : "direct",
       notes: available
@@ -129,6 +131,7 @@ export async function checkForAppUpdate(): Promise<AppUpdateInfo> {
 
 export async function downloadAndInstallAppUpdate(
   onProgress: (progress: AppUpdateProgress) => void,
+  onStage: (stage: AppUpdateInstallStage) => void,
 ): Promise<void> {
   if (!isTauri) {
     const totalBytes = 5_000_000;
@@ -141,6 +144,10 @@ export async function downloadAndInstallAppUpdate(
         percent: step * 20,
       });
     }
+    onStage("verifying");
+    await delay(300);
+    onStage("installing");
+    await delay(420);
     return;
   }
 
@@ -164,13 +171,48 @@ export async function downloadAndInstallAppUpdate(
       return;
     }
     if (event.event === "Finished") {
-      onProgress({ downloadedBytes: totalBytes || downloadedBytes, totalBytes, percent: 100 });
+      onProgress({
+        downloadedBytes: totalBytes || downloadedBytes,
+        totalBytes,
+        percent: 100,
+      });
+      onStage("verifying");
     }
   };
 
-  await pendingAppUpdate.downloadAndInstall(reportProgress, {
+  await pendingAppUpdate.download(reportProgress, {
     timeout: 120_000,
   });
+  onStage("installing");
+  await pendingAppUpdate.install();
+}
+
+export async function getAppUpdateEnvironment(): Promise<AppUpdateEnvironment> {
+  if (!isTauri) {
+    const translocated =
+      new URLSearchParams(window.location.search).get("qaUpdateLocation") ===
+      "translocated";
+    return {
+      canSelfUpdate: !translocated,
+      requiresRelocation: translocated,
+      currentAppPath: translocated
+        ? "/private/var/folders/.../AppTranslocation/.../方桥.app"
+        : "/Applications/方桥.app",
+      recommendedAppPath: "~/Applications/方桥.app",
+      reason: translocated
+        ? "方桥正从 macOS 的只读安全隔离位置运行，无法替换自身。请先将方桥安装到“应用程序”文件夹。"
+        : undefined,
+    };
+  }
+  return invoke<AppUpdateEnvironment>("app_update_environment");
+}
+
+export async function relocateAppForUpdates(): Promise<void> {
+  if (!isTauri) {
+    await delay(650);
+    return;
+  }
+  await invoke("relocate_app_for_updates");
 }
 
 export async function relaunchAfterAppUpdate(): Promise<void> {
@@ -178,7 +220,15 @@ export async function relaunchAfterAppUpdate(): Promise<void> {
     await delay(250);
     return;
   }
-  await relaunch();
+  await Promise.race([
+    relaunch(),
+    new Promise<never>((_, reject) =>
+      window.setTimeout(
+        () => reject(new Error("自动重启未响应，请手动退出方桥后重新打开。")),
+        10_000,
+      ),
+    ),
+  ]);
 }
 
 export async function discoverWorlds(): Promise<DiscoveryResult> {

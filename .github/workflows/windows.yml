@@ -153,7 +153,7 @@ jobs:
         run: |
           $tag = "${{ github.ref_name }}"
           $title = "方桥 $tag"
-          $notes = "提高 NAT 打洞成功率：远程房间发布前等待公网反射/端口映射候选，启用 QUIC 观测地址交换，并给同步 UDP 打洞最多 2.5 秒预热；继续保留 1200 字节安全 MTU、路径保活和黑洞自动切换。包含 macOS Apple Silicon 与 Windows x64 安装包。"
+          $notes = "修复应用更新进度到 100% 后无法完成的问题：macOS 会识别 App Translocation/只读运行位置，并在下载前安全安装到用户应用程序文件夹；更新界面现在分别显示下载、验签、安装与重启阶段，自动重启失败时可再次重启。包含 macOS Apple Silicon 与 Windows x64 安装包。"
 
           gh release view $tag 2>$null
           if ($LASTEXITCODE -ne 0) {

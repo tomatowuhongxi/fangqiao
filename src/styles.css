@@ -1994,7 +1994,8 @@ button:disabled {
   line-height: 1.55;
 }
 
-.update-status--available {
+.update-status--available,
+.update-status--relocation-required {
   border-color: #96cfba;
   color: var(--green-dark);
   background: #f0faf6;
@@ -2006,7 +2007,11 @@ button:disabled {
   background: #fff6f4;
 }
 
-.update-status--restarting {
+.update-status--verifying,
+.update-status--installing,
+.update-status--relocating,
+.update-status--restarting,
+.update-status--restart-required {
   border-color: #9bbdce;
   color: #246785;
   background: #f2f8fb;

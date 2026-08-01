@@ -1,6 +1,7 @@
 import { Check, Server, ShieldCheck } from "lucide-react";
 import { useState } from "react";
 import type {
+  AppUpdateEnvironment,
   AppUpdateInfo,
   AppUpdateProgress,
   AppUpdateState,
@@ -17,12 +18,14 @@ type SettingsViewProps = {
   embeddedRelay: boolean;
   updateState: AppUpdateState;
   updateInfo?: AppUpdateInfo;
+  updateEnvironment?: AppUpdateEnvironment;
   updateProgress?: AppUpdateProgress;
   updateMessage?: string;
   canInstallUpdate: boolean;
   onRetryRelay: () => void;
   onCheckUpdate: () => void;
   onInstallUpdate: () => void;
+  onRestartUpdate: () => void;
 };
 
 export function SettingsView({
@@ -33,12 +36,14 @@ export function SettingsView({
   embeddedRelay,
   updateState,
   updateInfo,
+  updateEnvironment,
   updateProgress,
   updateMessage,
   canInstallUpdate,
   onRetryRelay,
   onCheckUpdate,
   onInstallUpdate,
+  onRestartUpdate,
 }: SettingsViewProps) {
   const [draft, setDraft] = useState(relayUrl);
   const [saved, setSaved] = useState(false);
@@ -91,11 +96,13 @@ export function SettingsView({
       <UpdatePanel
         state={updateState}
         info={updateInfo}
+        environment={updateEnvironment}
         progress={updateProgress}
         message={updateMessage}
         canInstall={canInstallUpdate}
         onCheck={onCheckUpdate}
         onInstall={onInstallUpdate}
+        onRestart={onRestartUpdate}
       />
 
       <section className="settings-security">

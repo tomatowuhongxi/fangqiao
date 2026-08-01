@@ -1,18 +1,29 @@
 use futures_util::StreamExt;
 use iroh::{
     endpoint::{presets, Connection, QuicTransportConfig, RecvStream, SendStream},
-    Endpoint, EndpointAddr,
+    Endpoint, EndpointAddr, Watcher,
 };
 use serde::{Deserialize, Serialize};
-use std::time::{Duration, Instant};
+use std::{
+    net::IpAddr,
+    time::{Duration, Instant},
+};
 use tokio::{io::AsyncWriteExt, net::TcpStream};
 
 pub(crate) const ALPN: &[u8] = b"fangqiao/minecraft/1";
-pub(crate) const ONLINE_TIMEOUT: Duration = Duration::from_secs(5);
+// Iroh recommends allowing roughly one network-report interval before deciding
+// that its relay and NAT discovery services are unavailable.
+pub(crate) const ONLINE_TIMEOUT: Duration = Duration::from_secs(12);
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 pub(crate) const ACK_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const FALLBACK_BUDGET: Duration = Duration::from_secs(6);
-const DIRECT_PATH_WAIT: Duration = Duration::from_millis(1200);
+// Give simultaneous UDP hole punching time to validate a direct path before
+// forwarding Minecraft's login burst. This is still far below MC's timeout.
+const DIRECT_PATH_WAIT: Duration = Duration::from_millis(2500);
+// A relay handshake can complete before reflexive/port-mapped addresses have
+// reached watch_addr(). For remote rooms, wait a bounded amount of time so the
+// invitation contains the richest available direct-address set.
+const WAN_ADDRESS_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(4);
 const GRACEFUL_FINISH_TIMEOUT: Duration = Duration::from_secs(2);
 // Minecraft disconnects an unresponsive peer after roughly 30 seconds. Keep
 // every candidate path warm and abandon a black-holed direct path early enough
@@ -37,7 +48,7 @@ pub(crate) struct TransportStatus {
     pub rtt_ms: Option<u64>,
 }
 
-pub(crate) async fn create_endpoint() -> Result<Endpoint, String> {
+pub(crate) async fn create_endpoint(wait_for_wan_candidates: bool) -> Result<Endpoint, String> {
     let idle_timeout = CONNECTION_IDLE_TIMEOUT
         .try_into()
         .expect("60 seconds is a valid QUIC idle timeout");
@@ -54,6 +65,11 @@ pub(crate) async fn create_endpoint() -> Result<Endpoint, String> {
         .mtu_discovery_config(None)
         // Driver/VPN implementations occasionally mishandle UDP GSO bursts.
         .enable_segmentation_offload(false)
+        // Let both peers report the source address they observe for one another.
+        // This adds useful candidates behind CGNAT/double NAT; QUIC still
+        // validates every reported path before it can carry game traffic.
+        .send_observed_address_reports(true)
+        .receive_observed_address_reports(true)
         .build();
     let endpoint = Endpoint::builder(presets::N0)
         .alpns(vec![ALPN.to_vec()])
@@ -67,9 +83,56 @@ pub(crate) async fn create_endpoint() -> Result<Endpoint, String> {
         .is_err()
     {
         endpoint.close().await;
-        return Err("UDP/QUIC 端点在 5 秒内未能连接打洞服务。".to_string());
+        return Err("UDP/QUIC 端点在 12 秒内未能连接打洞服务。".to_string());
+    }
+
+    if wait_for_wan_candidates {
+        wait_for_wan_candidate(&endpoint).await;
     }
     Ok(endpoint)
+}
+
+async fn wait_for_wan_candidate(endpoint: &Endpoint) {
+    let deadline = Instant::now() + WAN_ADDRESS_DISCOVERY_TIMEOUT;
+    let mut addresses = endpoint.watch_addr();
+    loop {
+        if endpoint_addr_has_wan_candidate(&addresses.get()) {
+            return;
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        match tokio::time::timeout(remaining, addresses.updated()).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) | Err(_) => return,
+        }
+    }
+}
+
+fn endpoint_addr_has_wan_candidate(address: &EndpointAddr) -> bool {
+    address.ip_addrs().any(|address| is_wan_ip(address.ip()))
+}
+
+fn is_wan_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            !(ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_broadcast()
+                || ip.is_multicast())
+        }
+        IpAddr::V6(ip) => {
+            !(ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.is_unique_local()
+                || ip.is_unicast_link_local())
+        }
+    }
 }
 
 pub(crate) fn endpoint_addr_json(endpoint: &Endpoint) -> Result<String, String> {
@@ -228,6 +291,18 @@ mod tests {
         assert!(PATH_KEEP_ALIVE_INTERVAL < DEAD_PATH_TIMEOUT);
         assert!(DEAD_PATH_TIMEOUT < Duration::from_secs(30));
         assert!(DEAD_PATH_TIMEOUT < CONNECTION_IDLE_TIMEOUT);
+    }
+
+    #[test]
+    fn wan_candidate_filter_keeps_reflexive_and_cgnat_addresses() {
+        assert!(is_wan_ip("8.8.8.8".parse().unwrap()));
+        assert!(is_wan_ip("100.64.1.2".parse().unwrap()));
+        assert!(is_wan_ip("2606:4700:4700::1111".parse().unwrap()));
+        assert!(!is_wan_ip("127.0.0.1".parse().unwrap()));
+        assert!(!is_wan_ip("192.168.1.20".parse().unwrap()));
+        assert!(!is_wan_ip("169.254.1.2".parse().unwrap()));
+        assert!(!is_wan_ip("fd00::1".parse().unwrap()));
+        assert!(!is_wan_ip("fe80::1".parse().unwrap()));
     }
 
     #[test]

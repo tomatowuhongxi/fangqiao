@@ -1570,7 +1570,8 @@ async fn create_room(
     end_current_session(&state).await;
     let secret_bytes = random_secret()?;
     let public_key = public_key_base64(secret_bytes);
-    let p2p_endpoint = match p2p::create_endpoint().await {
+    let host_relay_url = host_relay_target(&input.relay_url, input.host_relay_url.as_deref())?;
+    let p2p_endpoint = match p2p::create_endpoint(host_relay_url.starts_with("wss://")).await {
         Ok(endpoint) => Some(endpoint),
         Err(message) => {
             emit_session_event(
@@ -1589,7 +1590,6 @@ async fn create_room(
     let host_p2p_addr = p2p_endpoint
         .as_ref()
         .and_then(|endpoint| p2p::endpoint_addr_json(endpoint).ok());
-    let host_relay_url = host_relay_target(&input.relay_url, input.host_relay_url.as_deref())?;
     let control_url = relay_endpoint(&host_relay_url, "/control")?;
     let mut socket = connect_relay_socket(&control_url, Duration::from_secs(8))
         .await
@@ -2027,22 +2027,23 @@ async fn join_room(
 
     let secret_bytes = random_secret()?;
     let public_key = public_key_base64(secret_bytes);
-    let guest_p2p_endpoint = match p2p::create_endpoint().await {
-        Ok(endpoint) => Some(endpoint),
-        Err(message) => {
-            emit_session_event(
-                &app,
-                SessionEvent {
-                    kind: "transport-fallback".into(),
-                    request_id: None,
-                    nickname: None,
-                    message: Some(format!("{message} 将使用兼容的 WebSocket 中继。")),
-                    connection_id: None,
-                },
-            );
-            None
-        }
-    };
+    let guest_p2p_endpoint =
+        match p2p::create_endpoint(effective_relay_url.starts_with("wss://")).await {
+            Ok(endpoint) => Some(endpoint),
+            Err(message) => {
+                emit_session_event(
+                    &app,
+                    SessionEvent {
+                        kind: "transport-fallback".into(),
+                        request_id: None,
+                        nickname: None,
+                        message: Some(format!("{message} 将使用兼容的 WebSocket 中继。")),
+                        connection_id: None,
+                    },
+                );
+                None
+            }
+        };
     let client_p2p_addr = guest_p2p_endpoint
         .as_ref()
         .and_then(|endpoint| p2p::endpoint_addr_json(endpoint).ok());

@@ -25,6 +25,11 @@ import type {
 
 export const isTauri = "__TAURI_INTERNALS__" in window;
 
+export async function getDiagnosticLogPath(): Promise<string | undefined> {
+  if (!isTauri) return "~/Library/Logs/app.fangqiao.desktop/transport.jsonl";
+  return (await invoke<string | null>("diagnostic_log_path")) || undefined;
+}
+
 const delay = (milliseconds: number) =>
   new Promise((resolve) => window.setTimeout(resolve, milliseconds));
 
@@ -416,6 +421,7 @@ export async function joinRoom(input: {
   nickname: string;
   code: string;
   relayUrl: string;
+  strictDirect: boolean;
 }): Promise<RoomJoined> {
   if (isTauri) {
     return invoke<RoomJoined>("join_room", { input });

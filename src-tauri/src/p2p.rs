@@ -20,6 +20,7 @@ pub(crate) const FALLBACK_BUDGET: Duration = Duration::from_secs(6);
 // Give simultaneous UDP hole punching time to validate a direct path before
 // forwarding Minecraft's login burst. This is still far below MC's timeout.
 const DIRECT_PATH_WAIT: Duration = Duration::from_millis(2500);
+const DIRECT_VALIDATION_WINDOW: Duration = Duration::from_millis(750);
 // A relay handshake can complete before reflexive/port-mapped addresses have
 // reached watch_addr(). For remote rooms, wait a bounded amount of time so the
 // invitation contains the richest available direct-address set.
@@ -153,6 +154,10 @@ pub(crate) async fn open_stream(
         .await
         .map_err(|_| "UDP/QUIC 点对点连接在 4 秒内没有响应。".to_string())?
         .map_err(|error| format!("UDP/QUIC 点对点连接失败：{error}"))?;
+    // Do not forward Minecraft's login burst onto a path merely because it won
+    // the first race. Give the selected direct path a short validation window;
+    // Iroh's sticky selector then keeps it until it is genuinely unhealthy.
+    let status = wait_for_preferred_path(&connection).await;
     let (mut send, mut recv) = connection
         .open_bi()
         .await
@@ -168,7 +173,6 @@ pub(crate) async fn open_stream(
         return Err("房主拒绝了 UDP/QUIC 游戏流。".to_string());
     }
 
-    let status = wait_for_preferred_path(&connection).await;
     Ok((connection, send, recv, status))
 }
 
@@ -255,7 +259,8 @@ pub(crate) fn transport_status(connection: &Connection) -> TransportStatus {
 async fn wait_for_preferred_path(connection: &Connection) -> TransportStatus {
     let initial = transport_status(connection);
     if initial.direct {
-        return initial;
+        tokio::time::sleep(DIRECT_VALIDATION_WINDOW).await;
+        return transport_status(connection);
     }
 
     let deadline = Instant::now() + DIRECT_PATH_WAIT;

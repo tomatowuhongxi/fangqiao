@@ -1,5 +1,7 @@
+mod diagnostics;
 mod p2p;
 mod relay;
+mod resilient;
 
 use aes_gcm::{
     aead::{Aead, KeyInit},
@@ -42,6 +44,7 @@ use x25519_dalek::{PublicKey, StaticSecret};
 type RelaySocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type SharedKeys = Arc<Mutex<HashMap<String, [u8; 32]>>>;
 type P2pAuthorizations = Arc<Mutex<HashMap<EndpointId, String>>>;
+type HostBridges = Arc<Mutex<HashMap<String, mpsc::Sender<resilient::Carrier>>>>;
 
 const RELAY_MESSAGE_LIMIT: usize = 2 * 1024 * 1024;
 const CONTROL_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
@@ -51,6 +54,8 @@ const CONTROL_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 const STREAM_SETUP_TIMEOUT: Duration = Duration::from_secs(18);
 const STREAM_PAIR_ATTEMPTS: usize = 3;
 const STREAM_RETRY_DELAYS_MS: [u64; STREAM_PAIR_ATTEMPTS - 1] = [100, 250];
+const ACTIVE_RECOVERY_BUDGET: Duration = Duration::from_secs(6);
+const DIRECT_RETRY_COOLDOWN: Duration = Duration::from_secs(45);
 
 #[derive(Default)]
 struct AppState {
@@ -121,6 +126,8 @@ struct JoinRoomInput {
     nickname: String,
     code: String,
     relay_url: String,
+    #[serde(default)]
+    strict_direct: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -1628,6 +1635,7 @@ async fn create_room(
     let share_code = format_share_code(&code, &share_relay_url);
     let keys: SharedKeys = Arc::new(Mutex::new(HashMap::new()));
     let p2p_authorizations: P2pAuthorizations = Arc::new(Mutex::new(HashMap::new()));
+    let host_bridges: HostBridges = Arc::new(Mutex::new(HashMap::new()));
     let (command_tx, command_rx) = mpsc::unbounded_channel();
     let (cancel_tx, cancel_rx) = watch::channel(false);
 
@@ -1639,6 +1647,8 @@ async fn create_room(
             code.clone(),
             input.target_port,
             p2p_authorizations.clone(),
+            keys.clone(),
+            host_bridges.clone(),
         ));
     }
 
@@ -1653,6 +1663,7 @@ async fn create_room(
         secret_bytes,
         keys,
         p2p_authorizations,
+        host_bridges,
     ));
 
     *state.session.lock().await = Some(SessionHandle {
@@ -1684,6 +1695,7 @@ async fn run_host_control(
     secret_bytes: [u8; 32],
     keys: SharedKeys,
     p2p_authorizations: P2pAuthorizations,
+    host_bridges: HostBridges,
 ) {
     let (mut writer, mut reader) = socket.split();
     let mut pending_public_keys: HashMap<String, String> = HashMap::new();
@@ -1811,15 +1823,18 @@ async fn run_host_control(
                                     let app_for_stream = app.clone();
                                     let relay_for_stream = relay_url.clone();
                                     let code_for_stream = room_code.clone();
+                                    let bridges_for_stream = host_bridges.clone();
                                     tokio::spawn(async move {
                                         let log_snapshot = minecraft_log_snapshot();
                                         let result = run_host_stream(
+                                            app_for_stream.clone(),
                                             &relay_for_stream,
                                             &code_for_stream,
                                             &request_id,
                                             &connection_id,
                                             target_port,
                                             key,
+                                            bridges_for_stream,
                                         ).await;
                                         if let Some(diagnosis) =
                                             diagnosis_after_snapshot_with_retry(log_snapshot).await
@@ -1885,29 +1900,176 @@ async fn run_host_control(
 }
 
 async fn run_host_stream(
+    app: AppHandle,
     relay_url: &str,
     code: &str,
     request_id: &str,
     connection_id: &str,
     target_port: u16,
     key: [u8; 32],
+    bridges: HostBridges,
 ) -> Result<(), String> {
-    let tcp = TcpStream::connect(("127.0.0.1", target_port))
-        .await
-        .map_err(|error| format!("无法连接本地世界 127.0.0.1:{target_port}：{error}"))?;
-    tcp.set_nodelay(true)
-        .map_err(|error| format!("无法启用本地世界低延迟模式：{error}"))?;
-    run_encrypted_stream(
+    let websocket = open_paired_relay_stream(
         relay_url,
         code,
         request_id,
         connection_id,
         "host",
-        tcp,
+    )
+    .await?;
+    attach_host_carrier(
+        app,
+        bridges,
+        request_id.to_string(),
+        connection_id.to_string(),
+        target_port,
         key,
-        None,
+        resilient::Carrier::websocket(websocket),
     )
     .await
+}
+
+fn host_bridge_key(request_id: &str, connection_id: &str) -> String {
+    format!("{request_id}:{connection_id}")
+}
+
+async fn report_bridge_events(
+    app: AppHandle,
+    request_id: String,
+    connection_id: String,
+    mut events: mpsc::UnboundedReceiver<resilient::BridgeEvent>,
+) {
+    let mut stats_samples = 0_u32;
+    while let Some(event) = events.recv().await {
+        let message = match event {
+            resilient::BridgeEvent::CarrierActive(kind) => {
+                diagnostics::append(&app, "carrier-active", &request_id, &connection_id, json!({
+                    "carrier": kind.label(),
+                }));
+                Some(format!("可靠会话已使用 {} 通道接通。", kind.label()))
+            }
+            resilient::BridgeEvent::CarrierLost { kind, reason } => {
+                diagnostics::append(&app, "carrier-lost", &request_id, &connection_id, json!({
+                    "carrier": kind.label(),
+                    "reason": &reason,
+                }));
+                Some(format!(
+                    "{} 通道停止传输：{reason} 正在保留 Minecraft 会话并恢复路径。",
+                    kind.label()
+                ))
+            }
+            resilient::BridgeEvent::Recovered(kind) => {
+                diagnostics::append(&app, "carrier-recovered", &request_id, &connection_id, json!({
+                    "carrier": kind.label(),
+                }));
+                Some(format!(
+                    "Minecraft 会话未中断，已切换到 {} 通道继续传输。",
+                    kind.label()
+                ))
+            }
+            resilient::BridgeEvent::Stats {
+                sent_bytes,
+                received_bytes,
+                unacked_bytes,
+            } => {
+                stats_samples = stats_samples.wrapping_add(1);
+                if stats_samples % 10 == 0 {
+                    diagnostics::append(&app, "traffic", &request_id, &connection_id, json!({
+                        "sentBytes": sent_bytes,
+                        "receivedBytes": received_bytes,
+                        "unackedBytes": unacked_bytes,
+                    }));
+                }
+                None
+            }
+        };
+        if let Some(message) = message {
+            emit_session_event(
+                &app,
+                SessionEvent {
+                    kind: "transport-changed".into(),
+                    request_id: Some(request_id.clone()),
+                    nickname: None,
+                    message: Some(message),
+                    connection_id: Some(connection_id.clone()),
+                },
+            );
+        }
+    }
+}
+
+#[tauri::command]
+fn diagnostic_log_path(app: AppHandle) -> Option<String> {
+    diagnostics::current_path(&app)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn attach_host_carrier(
+    app: AppHandle,
+    bridges: HostBridges,
+    request_id: String,
+    connection_id: String,
+    target_port: u16,
+    key: [u8; 32],
+    carrier: resilient::Carrier,
+) -> Result<(), String> {
+    let map_key = host_bridge_key(&request_id, &connection_id);
+    let existing = bridges.lock().await.get(&map_key).cloned();
+    let carrier = if let Some(sender) = existing {
+        match sender.send(carrier).await {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                bridges.lock().await.remove(&map_key);
+                error.0
+            }
+        }
+    } else {
+        carrier
+    };
+
+    let tcp = TcpStream::connect(("127.0.0.1", target_port))
+        .await
+        .map_err(|error| format!("无法连接本地世界 127.0.0.1:{target_port}：{error}"))?;
+    tcp.set_nodelay(true)
+        .map_err(|error| format!("无法启用本地世界低延迟模式：{error}"))?;
+    let (replacement_tx, replacement_rx) = mpsc::channel(3);
+    let (reconnect_tx, _reconnect_rx) = mpsc::unbounded_channel();
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    bridges
+        .lock()
+        .await
+        .insert(map_key.clone(), replacement_tx);
+    tokio::spawn(report_bridge_events(
+        app.clone(),
+        request_id.clone(),
+        connection_id.clone(),
+        event_rx,
+    ));
+    tokio::spawn(async move {
+        let result = resilient::bridge(
+            tcp,
+            carrier,
+            key,
+            replacement_rx,
+            reconnect_tx,
+            event_tx,
+        )
+        .await;
+        bridges.lock().await.remove(&map_key);
+        if let Err(message) = result {
+            emit_session_event(
+                &app,
+                SessionEvent {
+                    kind: "error".into(),
+                    request_id: Some(request_id),
+                    nickname: None,
+                    message: Some(message),
+                    connection_id: Some(connection_id),
+                },
+            );
+        }
+    });
+    Ok(())
 }
 
 async fn run_host_p2p_listener(
@@ -1917,6 +2079,8 @@ async fn run_host_p2p_listener(
     room_code: String,
     target_port: u16,
     authorizations: P2pAuthorizations,
+    keys: SharedKeys,
+    bridges: HostBridges,
 ) {
     loop {
         tokio::select! {
@@ -1926,6 +2090,8 @@ async fn run_host_p2p_listener(
                 let app_for_connection = app.clone();
                 let code_for_connection = room_code.clone();
                 let authorizations_for_connection = authorizations.clone();
+                let bridges_for_connection = bridges.clone();
+                let keys_for_connection = keys.clone();
                 tokio::spawn(async move {
                     let connection = match incoming.await {
                         Ok(connection) => connection,
@@ -1962,24 +2128,28 @@ async fn run_host_p2p_listener(
                             return Err("UDP/QUIC 游戏流授权信息不匹配。".to_string());
                         }
 
-                        let tcp = TcpStream::connect(("127.0.0.1", target_port))
-                            .await
-                            .map_err(|error| {
-                                format!(
-                                    "无法连接本地世界 127.0.0.1:{target_port}：{error}"
-                                )
-                            })?;
-                        tcp.set_nodelay(true).map_err(|error| {
-                            format!("无法启用本地世界低延迟模式：{error}")
-                        })?;
                         send.write_all(&[p2p::READY_BYTE])
                             .await
                             .map_err(|error| format!("确认 UDP/QUIC 游戏流失败：{error}"))?;
-                        p2p::bridge_tcp(tcp, send, recv).await
+                        let direct = p2p::transport_status(&connection).direct;
+                        let key = keys_for_connection
+                            .lock()
+                            .await
+                            .get(&authorized_request)
+                            .copied()
+                            .ok_or_else(|| "UDP/QUIC 会话密钥尚未就绪。".to_string())?;
+                        attach_host_carrier(
+                            app_for_connection.clone(),
+                            bridges_for_connection,
+                            authorized_request.clone(),
+                            handshake.connection_id,
+                            target_port,
+                            key,
+                            resilient::Carrier::quic(connection.clone(), send, recv, direct),
+                        )
+                        .await
                     }
                     .await;
-
-                    connection.close(0_u32.into(), b"stream finished");
                     if let Err(message) = result {
                         emit_session_event(&app_for_connection, SessionEvent {
                             kind: "error".into(),
@@ -2155,6 +2325,7 @@ async fn join_room(
         request_id.clone(),
         shared_key,
         p2p_target,
+        input.strict_direct,
     ));
 
     *state.session.lock().await = Some(SessionHandle {
@@ -2253,6 +2424,7 @@ async fn run_guest_listener(
     request_id: String,
     key: [u8; 32],
     p2p_target: Option<(Endpoint, iroh::EndpointAddr)>,
+    strict_direct: bool,
 ) {
     loop {
         tokio::select! {
@@ -2297,6 +2469,7 @@ async fn run_guest_listener(
                                 tcp,
                                 key,
                                 p2p_for_stream,
+                                strict_direct,
                                 Some(ready_tx),
                             );
                             tokio::pin!(stream);
@@ -2369,60 +2542,269 @@ async fn run_guest_stream(
     tcp: TcpStream,
     key: [u8; 32],
     p2p_target: Option<(Endpoint, iroh::EndpointAddr)>,
+    strict_direct: bool,
     mut ready_tx: Option<oneshot::Sender<StreamReady>>,
 ) -> Result<(), String> {
-    if let Some((endpoint, host_addr)) = p2p_target {
-        let handshake = p2p::StreamHandshake {
-            code: code.to_string(),
-            request_id: request_id.to_string(),
-            connection_id: connection_id.to_string(),
-        };
-        match p2p::open_stream(&endpoint, host_addr, &handshake).await {
+    let handshake = p2p::StreamHandshake {
+        code: code.to_string(),
+        request_id: request_id.to_string(),
+        connection_id: connection_id.to_string(),
+    };
+    let mut initial_kind = resilient::CarrierKind::WebSocket;
+    let initial = if let Some((endpoint, host_addr)) = p2p_target.as_ref() {
+        match p2p::open_stream(endpoint, host_addr.clone(), &handshake).await {
             Ok((connection, send, recv, status)) => {
-                if let Some(sender) = ready_tx.take() {
-                    let _ = sender.send(StreamReady::P2p {
-                        direct: status.direct,
-                        rtt_ms: status.rtt_ms,
+                if status.direct {
+                    initial_kind = resilient::CarrierKind::QuicDirect;
+                    if let Some(sender) = ready_tx.take() {
+                        let _ = sender.send(StreamReady::P2p {
+                            direct: true,
+                            rtt_ms: status.rtt_ms,
+                        });
+                    }
+                    resilient::Carrier::quic(connection, send, recv, true)
+                } else {
+                    connection.close(0_u32.into(), b"external quic relay disabled");
+                    if strict_direct {
+                        return Err("严格直连已开启，但当前只建立了外部 QUIC 中继路径；方桥已拒绝传输游戏数据。".to_string());
+                    }
+                    emit_session_event(&app, SessionEvent {
+                        kind: "transport-fallback".into(),
+                        request_id: Some(request_id.to_string()),
+                        nickname: None,
+                        message: Some("没有验证到端到端 UDP 直连；按照轻依赖策略改用方桥现有 WebSocket 通道，不传输到外部免费 QUIC 中继。".into()),
+                        connection_id: Some(connection_id.to_string()),
                     });
+                    let websocket = open_paired_relay_stream(
+                        relay_url,
+                        code,
+                        request_id,
+                        connection_id,
+                        "guest",
+                    )
+                    .await?;
+                    if let Some(sender) = ready_tx.take() {
+                        let _ = sender.send(StreamReady::WebSocket);
+                    }
+                    resilient::Carrier::websocket(websocket)
                 }
-                let monitor = tokio::spawn(monitor_p2p_path(
-                    app,
-                    connection.clone(),
-                    request_id.to_string(),
-                    connection_id.to_string(),
-                    status.direct,
-                ));
-                let result = p2p::bridge_tcp(tcp, send, recv).await;
-                connection.close(0_u32.into(), b"stream finished");
-                monitor.abort();
-                return result;
             }
             Err(error) => {
+                if strict_direct {
+                    return Err(format!("严格直连已开启，UDP/QUIC 直连失败：{error}"));
+                }
                 emit_session_event(
                     &app,
                     SessionEvent {
                         kind: "transport-fallback".into(),
                         request_id: Some(request_id.to_string()),
                         nickname: None,
-                        message: Some(format!("{error} 正在自动回退到兼容的 WebSocket 中继。")),
+                        message: Some(format!("{error} 正在使用现有 WebSocket 紧急通道。")),
                         connection_id: Some(connection_id.to_string()),
                     },
                 );
+                let websocket = open_paired_relay_stream(
+                    relay_url,
+                    code,
+                    request_id,
+                    connection_id,
+                    "guest",
+                )
+                .await?;
+                if let Some(sender) = ready_tx.take() {
+                    let _ = sender.send(StreamReady::WebSocket);
+                }
+                resilient::Carrier::websocket(websocket)
+            }
+        }
+    } else {
+        if strict_direct {
+            return Err("严格直连已开启，但双方没有交换到可用的 UDP/QUIC 地址。".to_string());
+        }
+        let websocket = open_paired_relay_stream(
+            relay_url,
+            code,
+            request_id,
+            connection_id,
+            "guest",
+        )
+        .await?;
+        if let Some(sender) = ready_tx.take() {
+            let _ = sender.send(StreamReady::WebSocket);
+        }
+        resilient::Carrier::websocket(websocket)
+    };
+
+    let (replacement_tx, replacement_rx) = mpsc::channel(3);
+    let (reconnect_tx, reconnect_rx) = mpsc::unbounded_channel();
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    tokio::spawn(report_bridge_events(
+        app.clone(),
+        request_id.to_string(),
+        connection_id.to_string(),
+        event_rx,
+    ));
+    let recovery = tokio::spawn(run_guest_recovery(
+        app,
+        relay_url.to_string(),
+        code.to_string(),
+        request_id.to_string(),
+        connection_id.to_string(),
+        handshake,
+        p2p_target,
+        initial_kind,
+        strict_direct,
+        replacement_tx,
+        reconnect_rx,
+    ));
+    let result = resilient::bridge(
+        tcp,
+        initial,
+        key,
+        replacement_rx,
+        reconnect_tx,
+        event_tx,
+    )
+    .await;
+    recovery.abort();
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_guest_recovery(
+    app: AppHandle,
+    relay_url: String,
+    code: String,
+    request_id: String,
+    connection_id: String,
+    handshake: p2p::StreamHandshake,
+    p2p_target: Option<(Endpoint, iroh::EndpointAddr)>,
+    initial_kind: resilient::CarrierKind,
+    strict_direct: bool,
+    replacements: mpsc::Sender<resilient::Carrier>,
+    mut reconnect_requests: mpsc::UnboundedReceiver<()>,
+) {
+    let mut current_kind = initial_kind;
+    loop {
+        let should_probe_direct = current_kind == resilient::CarrierKind::WebSocket
+            && p2p_target.is_some();
+        if should_probe_direct {
+            tokio::select! {
+                request = reconnect_requests.recv() => {
+                    if request.is_none() { return; }
+                }
+                _ = tokio::time::sleep(DIRECT_RETRY_COOLDOWN) => {
+                    if let Some((endpoint, host_addr)) = p2p_target.as_ref() {
+                        if let Ok(Ok((connection, send, recv, status))) = tokio::time::timeout(
+                            ACTIVE_RECOVERY_BUDGET,
+                            p2p::open_stream(endpoint, host_addr.clone(), &handshake),
+                        ).await {
+                            if status.direct {
+                                if replacements.send(resilient::Carrier::quic(
+                                    connection,
+                                    send,
+                                    recv,
+                                    true,
+                                )).await.is_err() {
+                                    return;
+                                }
+                                current_kind = resilient::CarrierKind::QuicDirect;
+                                emit_session_event(&app, SessionEvent {
+                                    kind: "transport-changed".into(),
+                                    request_id: Some(request_id.clone()),
+                                    nickname: None,
+                                    message: Some("直连连续冷却后重新验证成功，准备恢复 UDP/QUIC 直连。".into()),
+                                    connection_id: Some(connection_id.clone()),
+                                });
+                            } else {
+                                connection.close(0_u32.into(), b"direct path required");
+                            }
+                            continue;
+                        }
+                    }
+                    continue;
+                }
+            }
+        } else if reconnect_requests.recv().await.is_none() {
+            return;
+        }
+
+        if strict_direct {
+            if let Some((endpoint, host_addr)) = p2p_target.as_ref() {
+                if let Ok(Ok((connection, send, recv, status))) = tokio::time::timeout(
+                    ACTIVE_RECOVERY_BUDGET,
+                    p2p::open_stream(endpoint, host_addr.clone(), &handshake),
+                ).await {
+                    if status.direct {
+                        if replacements.send(resilient::Carrier::quic(
+                            connection,
+                            send,
+                            recv,
+                            true,
+                        )).await.is_err() {
+                            return;
+                        }
+                        current_kind = resilient::CarrierKind::QuicDirect;
+                        continue;
+                    }
+                    connection.close(0_u32.into(), b"direct path required");
+                }
+            }
+            emit_session_event(&app, SessionEvent {
+                kind: "transport-fallback".into(),
+                request_id: Some(request_id.clone()),
+                nickname: None,
+                message: Some("严格直连恢复失败；根据隐私设置，方桥没有启用 WebSocket 紧急通道。".into()),
+                connection_id: Some(connection_id.clone()),
+            });
+            continue;
+        }
+
+        // During an active-session failure, prefer the already-existing relay
+        // instead of waiting for another NAT attempt. This keeps recovery below
+        // Minecraft's keepalive deadline without adding a new service.
+        let recovered = tokio::time::timeout(
+            ACTIVE_RECOVERY_BUDGET,
+            open_paired_relay_stream(
+                &relay_url,
+                &code,
+                &request_id,
+                &connection_id,
+                "guest",
+            ),
+        )
+        .await;
+        match recovered {
+            Ok(Ok(websocket)) => {
+                if replacements
+                    .send(resilient::Carrier::websocket(websocket))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                current_kind = resilient::CarrierKind::WebSocket;
+            }
+            Ok(Err(error)) => {
+                emit_session_event(&app, SessionEvent {
+                    kind: "transport-fallback".into(),
+                    request_id: Some(request_id.clone()),
+                    nickname: None,
+                    message: Some(format!("紧急 WebSocket 通道恢复失败：{error}")),
+                    connection_id: Some(connection_id.clone()),
+                });
+            }
+            Err(_) => {
+                emit_session_event(&app, SessionEvent {
+                    kind: "transport-fallback".into(),
+                    request_id: Some(request_id.clone()),
+                    nickname: None,
+                    message: Some("紧急 WebSocket 通道未能在 6 秒内完成配对。".into()),
+                    connection_id: Some(connection_id.clone()),
+                });
             }
         }
     }
-
-    run_encrypted_stream(
-        relay_url,
-        code,
-        request_id,
-        connection_id,
-        "guest",
-        tcp,
-        key,
-        ready_tx,
-    )
-    .await
 }
 
 async fn monitor_p2p_path(
@@ -3034,6 +3416,7 @@ pub fn run() {
             respond_join_request,
             join_room,
             end_session,
+            diagnostic_log_path,
             system_proxy_url,
             platform_name,
             app_update_environment,

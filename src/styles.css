@@ -1959,6 +1959,41 @@ button:disabled {
   margin-bottom: 0;
 }
 
+.privacy-toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 15px 16px;
+  border: 1px solid #ced8d4;
+  border-radius: 9px;
+  background: #f8fbfa;
+  cursor: pointer;
+}
+
+.privacy-toggle input {
+  width: 17px;
+  height: 17px;
+  flex: none;
+  margin: 2px 0 0;
+  accent-color: var(--green);
+}
+
+.privacy-toggle span {
+  display: grid;
+  gap: 5px;
+}
+
+.privacy-toggle strong {
+  color: var(--ink);
+  font-size: 13px;
+}
+
+.privacy-toggle small {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.55;
+}
+
 .update-panel {
   margin-top: 18px;
 }
@@ -2121,6 +2156,25 @@ button:disabled {
   color: var(--muted);
   font-size: 12px;
   line-height: 1.6;
+}
+
+.settings-diagnostics {
+  margin-top: 12px;
+}
+
+.diagnostic-path {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+  padding: 7px 10px;
+  border: 1px solid #b9cbc4;
+  border-radius: 7px;
+  color: var(--green-dark);
+  background: white;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
 }
 
 .update-prompt {

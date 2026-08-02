@@ -55,6 +55,7 @@ const LOCAL_RELAY_URL = "ws://127.0.0.1:8787";
 const CONNECTION_MODE_KEY = "fangqiao.connectionMode:v2";
 const REMOTE_RELAY_URL_KEY = "fangqiao.remoteRelayUrl:v2";
 const REMOTE_RELAY_MODE_KEY = "fangqiao.remoteRelayMode:v3";
+const STRICT_DIRECT_KEY = "fangqiao.strictDirect:v1";
 const QUICK_RELAY_RETRY_DELAYS = [0, 800, 1_400, 2_400, 3_600];
 
 const wait = (milliseconds: number) =>
@@ -129,6 +130,9 @@ function App() {
     useState<ConnectionMode>(loadConnectionMode);
   const [remoteRelayMode, setRemoteRelayMode] =
     useState<RemoteRelayMode>(loadRemoteRelayMode);
+  const [strictDirect, setStrictDirect] = useState(
+    () => readSetting(STRICT_DIRECT_KEY) === "true",
+  );
   const [relayUrl, setRelayUrl] = useState(loadInitialRelayUrl);
   const [cloudflaredStatus, setCloudflaredStatus] =
     useState<CloudflaredStatus>();
@@ -388,6 +392,10 @@ function App() {
   useEffect(() => {
     writeSetting(REMOTE_RELAY_MODE_KEY, remoteRelayMode);
   }, [remoteRelayMode]);
+
+  useEffect(() => {
+    writeSetting(STRICT_DIRECT_KEY, String(strictDirect));
+  }, [strictDirect]);
 
   const handleConnectionModeChange = (nextMode: ConnectionMode) => {
     if (nextMode === connectionMode) return;
@@ -676,6 +684,7 @@ function App() {
         nickname: nickname.trim(),
         code: roomCode.trim(),
         relayUrl,
+        strictDirect,
       });
       setJoined(result);
       setMode("joined");
@@ -860,6 +869,8 @@ function App() {
         relayState={relayState}
         relayMessage={relayMessage}
         embeddedRelay={embeddedRelay}
+        strictDirect={strictDirect}
+        onStrictDirectChange={setStrictDirect}
         updateState={updateState}
         updateInfo={updateInfo}
         updateEnvironment={updateEnvironment}

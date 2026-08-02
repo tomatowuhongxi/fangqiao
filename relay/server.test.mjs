@@ -58,6 +58,7 @@ test("creates a room and completes an approved join", async (context) => {
     nickname: "Lucky",
     hostPublicKey: "host-key",
     hostP2pAddr: "host-p2p-address",
+    protocolVersion: 2,
     ttlMinutes: 60,
   }));
   const created = await nextJson(host);
@@ -73,6 +74,7 @@ test("creates a room and completes an approved join", async (context) => {
     nickname: "Alex",
     clientPublicKey: "guest-key",
     clientP2pAddr: "guest-p2p-address",
+    protocolVersion: 2,
   }));
   const pending = await nextJson(guest);
   const request = await hostRequestPromise;
@@ -90,6 +92,37 @@ test("creates a room and completes an approved join", async (context) => {
   assert.equal(approval.type, "join_approved");
   assert.equal(approval.hostPublicKey, "host-key");
   assert.equal(approval.hostP2pAddr, "host-p2p-address");
+  assert.equal(approval.protocolVersion, 2);
+});
+
+test("rejects peers using different reliable-session protocols", async (context) => {
+  const relay = createRelayServer({ port: 0 });
+  const address = await relay.start();
+  context.after(() => relay.stop());
+  const base = `ws://127.0.0.1:${address.port}`;
+
+  const host = await connect(`${base}/control`);
+  context.after(() => host.close());
+  host.send(JSON.stringify({
+    type: "create_room",
+    nickname: "Host",
+    hostPublicKey: "host-key",
+    protocolVersion: 2,
+  }));
+  const room = await nextJson(host);
+
+  const guest = await connect(`${base}/control`);
+  context.after(() => guest.close());
+  guest.send(JSON.stringify({
+    type: "join_room",
+    code: room.code,
+    nickname: "Old Guest",
+    clientPublicKey: "guest-key",
+    protocolVersion: 1,
+  }));
+  const rejection = await nextJson(guest);
+  assert.equal(rejection.type, "join_rejected");
+  assert.match(rejection.reason, /协议不一致/);
 });
 
 test("pairs two stream sockets and forwards binary frames unchanged", async (context) => {

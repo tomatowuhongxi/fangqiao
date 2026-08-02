@@ -2,7 +2,7 @@
 
 方桥是一个面向 Minecraft Java 版的跨平台联机桥接器。它让房主把“对局域网开放”的世界通过加密中继分享给朋友，无需修改路由器端口，也不要求参与者使用相同的桌面操作系统。
 
-当前版本：`v0.4.3 更新修复版`
+当前版本：`v0.5.0 可靠会话版`
 
 ## 已实现
 
@@ -21,9 +21,13 @@
 - Quick Tunnel 只作为好友的公网入口；房主控制与游戏流量直接连接本机中继，避免数据进入房主后再次绕行 Cloudflare
 - 游戏数据优先使用 UDP/QUIC、NAT 打洞和点对点直连，避免 TCP 套 WebSocket/TCP 在丢包时产生队头阻塞
 - 远程房间发布前等待公网反射/端口映射候选，并通过 QUIC 观测地址交换补充双层 NAT、CGNAT 与热点网络下的可用路径
-- 点对点失败时自动使用加密 QUIC 中继，再失败则兼容回退到原有 Cloudflare WebSocket 中继
-- 界面显示当前为点对点直连、QUIC 中继或 WebSocket 回退，并报告 QUIC 路径 RTT
-- Minecraft 1.20.1 登录阶段约有 600 tick（正常 20 TPS 下约 30 秒）的超时窗口；方桥正常建流目标为 1 秒内，故障恢复上限为 18 秒，并在好友端显示实际配对耗时
+- 只有验证为端到端 IP 路径的 UDP/QUIC 才会打开游戏流；外部 QUIC 中继不承载 Minecraft 数据
+- 点对点不可用或运行中退化时，自动使用项目已有的加密 Cloudflare WebSocket 通道，不增加新的中继服务
+- 在 QUIC 与 WebSocket 之上增加可靠会话层：按字节序号确认、去重和补发，切换载体时不重建 Minecraft TCP 连接
+- 每秒端到端心跳，连续 4 秒无入站数据即判定黑洞；替换路径最多等待 8 秒，显著早于 Minecraft 约 30 秒的超时窗口
+- WebSocket 连续稳定 90 秒后才会重新探测直连；备用通道再次异常会重置冷却，避免路径反复抖动
+- 界面显示当前为点对点直连或 WebSocket 回退，并报告 QUIC 路径 RTT、切换原因和恢复结果
+- 本地滚动记录不含房间码、地址、昵称和密钥的传输诊断日志，便于区分本地 Minecraft 关闭、直连黑洞和中继故障
 - 等待 Cloudflare 边缘节点真正注册并自动重试公网连接，失败时关闭并清除失效临时地址
 - 将“免费隧道组件已安装”和“公网中继已在线”显示为不同状态
 - 可选的自定义公网 `wss://` 中继
@@ -100,7 +104,7 @@ FANGQIAO_RELAY_HOST=0.0.0.0 FANGQIAO_RELAY_PORT=8787 npm run relay
 
 ### 3. 朋友加入
 
-1. 双方都升级到 v0.4.2。打开方桥并粘贴完整的跨设备连接码；免费远程码形如 `ABCD-EFGH@wss://随机名称.trycloudflare.com`。
+1. 双方都升级到 v0.5.0。v0.5.0 使用新的可靠会话协议，不能与 v0.4.x 混用。打开方桥并粘贴完整的跨设备连接码；免费远程码形如 `ABCD-EFGH@wss://随机名称.trycloudflare.com`。
 2. 等待房主批准。
 3. 方桥显示本地地址后，在 Minecraft 的“多人游戏 → 直接连接”中输入该地址，例如 `127.0.0.1:53142`。
 
@@ -172,6 +176,10 @@ v0.4.2 会在远程房间发布前等待最多 4 秒来收集公网反射或路�
 v0.4.3 修复 macOS 从“下载”文件夹直接运行时被 App Translocation 映射到只读路径、
 导致更新进度到 100% 后无法替换应用的问题；新版会在下载前迁移到用户应用程序文件夹，
 并分别显示下载、验签、安装与重启状态。
+v0.5.0 在 QUIC/WebSocket 之上引入可跨路径恢复的可靠会话：4 秒识别黑洞、8 秒内替换
+载体，并对尚未确认的数据去重补发；Minecraft 本地 TCP 不因换路而重建。未验证为端到端
+直连的 QUIC 路径不会承载游戏数据，失败时只使用原有 Cloudflare WebSocket 保底；
+WebSocket 稳定 90 秒后才重新尝试直连。由于线协议升级，联机双方必须一起更新。
 
 更新清单和签名包由免费的静态 Vercel 项目托管：
 
@@ -210,8 +218,8 @@ GitHub Actions 下载 Windows 构建产物后，可将签名安装包加入更�
 ```bash
 npm run update:prepare -- \
   --target windows-x86_64 \
-  --artifact "work/windows-v0.4.0/Fangqiao_0.4.0_windows_x64-setup.exe" \
-  --signature "work/windows-v0.4.0/Fangqiao_0.4.0_windows_x64-setup.exe.sig" \
+  --artifact "work/windows-v0.5.0/Fangqiao_0.5.0_windows_x64-setup.exe" \
+  --signature "work/windows-v0.5.0/Fangqiao_0.5.0_windows_x64-setup.exe.sig" \
   --notes "本次更新说明"
 ```
 
@@ -221,8 +229,8 @@ npm run update:prepare -- \
 房主 Minecraft ← TCP 本机 → 房主方桥
                               ▲
                               │ UDP/QUIC 点对点直连（首选）
-                              │ 免费 QUIC 中继（自动兜底）
-                              │ Cloudflare WebSocket（兼容回退）
+                              │ 可靠会话：确认、去重、补发、换路
+                              │ Cloudflare WebSocket（现有紧急通道）
                               ▼
 朋友 Minecraft ← TCP 本机 → 朋友方桥
 
@@ -239,10 +247,10 @@ X25519 计算共享秘密，再使用房间上下文经 HKDF-SHA256 派生会话
 - v0.4.0 发布流程同时生成 macOS Apple Silicon 与 Windows x64 签名更新包；Linux 和 Intel Mac 仍需在对应构建环境产出并上传。
 - 免费异地联机依赖 Cloudflare Quick Tunnel，地址是临时的，结束房间或退出方桥后失效。
 - 中继目前保存在内存中，服务重启会结束全部房间。
-- 某些严格 NAT、校园网或封锁 UDP 的网络无法打洞，会自动回退中继；免费 QUIC 中继没有 SLA，界面会明确显示未能直连。
+- 某些严格 NAT、校园网或封锁 UDP 的网络无法打洞，会自动回退到邀请码已有的 Cloudflare WebSocket 通道；未验证为直连的 QUIC 路径不会承载游戏数据。
 - 房间码约 40 bit 随机性，并有房主批准；正式公网服务还应加入速率限制、滥用防护和可观测性。
 - 不支持基岩版，也不负责跨 Minecraft 协议版本或模组转换。
-- 睡眠、切换网络或系统防火墙可能中断现有会话，MVP 尚未实现自动重连。
+- 短暂 UDP 黑洞会保留 Minecraft 会话并自动换路；睡眠、切换网络或系统防火墙若让双方所有通道中断超过恢复窗口，仍需重新连接。
 
 ## 项目结构
 

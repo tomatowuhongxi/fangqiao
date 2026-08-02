@@ -134,6 +134,7 @@ test("creates, approves, pairs, and forwards an encrypted frame", async (context
       nickname: "Lucky",
       hostPublicKey: "host-key",
       hostP2pAddr: "host-p2p-address",
+      protocolVersion: 2,
       ttlMinutes: 60,
     }),
   );
@@ -151,6 +152,7 @@ test("creates, approves, pairs, and forwards an encrypted frame", async (context
       nickname: "Alex",
       clientPublicKey: "guest-key",
       clientP2pAddr: "guest-p2p-address",
+      protocolVersion: 2,
     }),
   );
   const pending = await nextJson(guest);
@@ -175,6 +177,7 @@ test("creates, approves, pairs, and forwards an encrypted frame", async (context
   assert.equal(approval.type, "join_approved");
   assert.equal(approval.hostPublicKey, "host-key");
   assert.equal(approval.hostP2pAddr, "host-p2p-address");
+  assert.equal(approval.protocolVersion, 2);
   assert.equal(joined.type, "guest_joined");
   assert.equal(joined.requestId, request.requestId);
 

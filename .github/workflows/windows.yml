@@ -153,7 +153,7 @@ jobs:
         run: |
           $tag = "${{ github.ref_name }}"
           $title = "方桥 $tag"
-          $notes = "修复应用更新进度到 100% 后无法完成的问题：macOS 会识别 App Translocation/只读运行位置，并在下载前安全安装到用户应用程序文件夹；更新界面现在分别显示下载、验签、安装与重启阶段，自动重启失败时可再次重启。包含 macOS Apple Silicon 与 Windows x64 安装包。"
+          $notes = "新增可靠会话层：UDP/QUIC 直连黑洞会在 4 秒内识别，保留 Minecraft TCP 会话并切换到现有加密 WebSocket 通道；数据按序确认和补发，避免死亡、指令或区块突发时丢流。未验证为端到端直连的 QUIC 路径不会承载游戏数据，恢复直连前有 90 秒稳定冷却期。此协议升级要求联机双方同时更新到 v0.5.0。包含 macOS Apple Silicon 与 Windows x64 安装包。"
 
           gh release view $tag 2>$null
           if ($LASTEXITCODE -ne 0) {

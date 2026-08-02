@@ -100,11 +100,11 @@ export async function checkForAppUpdate(): Promise<AppUpdateInfo> {
     const available = mockState === "available";
     return {
       currentVersion: packageMetadata.version,
-      latestVersion: available ? "0.4.4" : packageMetadata.version,
+      latestVersion: available ? "0.5.1" : packageMetadata.version,
       available,
       connectionMode: mockState === "proxy" ? "system-proxy" : "direct",
       notes: available
-        ? "继续改善点对点连接与网络路径诊断。"
+        ? "继续改善可靠会话与网络路径诊断。"
         : undefined,
       publishedAt: available ? "2026-07-30T13:30:00.000Z" : undefined,
     };

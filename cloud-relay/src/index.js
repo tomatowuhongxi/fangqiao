@@ -269,6 +269,7 @@ export class FangqiaoRelay extends DurableObject {
         hostPublicKey: String(payload.hostPublicKey || ""),
         hostP2pAddr:
           typeof payload.hostP2pAddr === "string" ? payload.hostP2pAddr : null,
+        protocolVersion: Number(payload.protocolVersion) || 1,
         expiresAt,
       });
       sendJson(socket, { type: "room_created", code, expiresAt });
@@ -290,6 +291,15 @@ export class FangqiaoRelay extends DurableObject {
         });
         return;
       }
+      const hostState = socketState(host);
+      const guestProtocol = Number(payload.protocolVersion) || 1;
+      if (guestProtocol !== hostState.protocolVersion) {
+        sendJson(socket, {
+          type: "join_rejected",
+          reason: `方桥联机协议不一致（房主 ${hostState.protocolVersion}，好友 ${guestProtocol}）。请双方更新到同一版本后，由房主重新创建房间。`,
+        });
+        return;
+      }
 
       const requestId = crypto.randomUUID();
       const nickname = String(payload.nickname || "好友").slice(0, 32);
@@ -304,7 +314,6 @@ export class FangqiaoRelay extends DurableObject {
         clientP2pAddr:
           typeof payload.clientP2pAddr === "string" ? payload.clientP2pAddr : null,
       });
-      const hostState = socketState(host);
       sendJson(socket, {
         type: "join_pending",
         requestId,
@@ -336,6 +345,7 @@ export class FangqiaoRelay extends DurableObject {
           hostNickname: state.nickname,
           hostPublicKey: state.hostPublicKey,
           hostP2pAddr: state.hostP2pAddr,
+          protocolVersion: state.protocolVersion,
           expiresAt: state.expiresAt,
         });
         sendJson(socket, {

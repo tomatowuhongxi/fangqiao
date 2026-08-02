@@ -32,6 +32,7 @@ struct Room {
     host_nickname: String,
     host_public_key: String,
     host_p2p_addr: Option<String>,
+    protocol_version: u64,
     expires_at: u64,
     join_requests: HashSet<String>,
     approved_requests: HashSet<String>,
@@ -198,6 +199,7 @@ async fn control_socket(socket: WebSocket, state: RelayState) {
                     .unwrap_or_default()
                     .to_string();
                 let host_p2p_addr = value["hostP2pAddr"].as_str().map(str::to_string);
+                let protocol_version = value["protocolVersion"].as_u64().unwrap_or(1);
 
                 identity = Some(ControlIdentity::Host { code: code.clone() });
                 inner.rooms.insert(
@@ -208,6 +210,7 @@ async fn control_socket(socket: WebSocket, state: RelayState) {
                         host_nickname,
                         host_public_key,
                         host_p2p_addr,
+                        protocol_version,
                         expires_at,
                         join_requests: HashSet::new(),
                         approved_requests: HashSet::new(),
@@ -247,6 +250,21 @@ async fn control_socket(socket: WebSocket, state: RelayState) {
                     );
                     continue;
                 };
+                let guest_protocol = value["protocolVersion"].as_u64().unwrap_or(1);
+                if guest_protocol != room.protocol_version {
+                    send_json(
+                        &tx,
+                        json!({
+                            "type": "join_rejected",
+                            "reason": format!(
+                                "方桥联机协议不一致（房主 {}，好友 {}）。请双方更新到同一版本后，由房主重新创建房间。",
+                                room.protocol_version,
+                                guest_protocol
+                            )
+                        }),
+                    );
+                    continue;
+                }
                 if room.expires_at <= now_millis() {
                     send_json(
                         &tx,
@@ -319,6 +337,7 @@ async fn control_socket(socket: WebSocket, state: RelayState) {
                             "hostNickname": room.host_nickname,
                             "hostPublicKey": room.host_public_key,
                             "hostP2pAddr": room.host_p2p_addr,
+                            "protocolVersion": room.protocol_version,
                             "expiresAt": room.expires_at
                         }),
                     );

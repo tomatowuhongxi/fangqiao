@@ -25,7 +25,6 @@ const MAX_WIRE_FRAME: usize = DATA_CHUNK + 128;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CarrierKind {
     QuicDirect,
-    QuicRelay,
     WebSocket,
 }
 
@@ -33,7 +32,6 @@ impl CarrierKind {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::QuicDirect => "quic-direct",
-            Self::QuicRelay => "quic-relay",
             Self::WebSocket => "websocket",
         }
     }
@@ -44,7 +42,6 @@ pub(crate) enum Carrier {
         connection: Connection,
         send: SendStream,
         recv: RecvStream,
-        direct: bool,
     },
     WebSocket(RelaySocket),
 }
@@ -54,13 +51,11 @@ impl Carrier {
         connection: Connection,
         send: SendStream,
         recv: RecvStream,
-        direct: bool,
     ) -> Self {
         Self::Quic {
             connection,
             send,
             recv,
-            direct,
         }
     }
 
@@ -74,13 +69,8 @@ impl Carrier {
                 connection,
                 send,
                 recv,
-                direct,
             } => CarrierParts {
-                kind: if direct {
-                    CarrierKind::QuicDirect
-                } else {
-                    CarrierKind::QuicRelay
-                },
+                kind: CarrierKind::QuicDirect,
                 writer: CarrierWriter::Quic(send),
                 reader: CarrierReader::Quic(recv),
                 connection: Some(connection),

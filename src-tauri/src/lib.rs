@@ -60,6 +60,7 @@ const ACTIVE_RECOVERY_BUDGET: Duration = Duration::from_secs(6);
 // resets this window, so an unstable network cannot make the session flap
 // repeatedly between paths.
 const DIRECT_RETRY_COOLDOWN: Duration = Duration::from_secs(90);
+pub(crate) const TRANSPORT_PROTOCOL_VERSION: u64 = 2;
 
 #[derive(Default)]
 struct AppState {
@@ -149,27 +150,15 @@ struct RoomJoined {
 
 #[derive(Debug)]
 enum StreamReady {
-    P2p { direct: bool, rtt_ms: Option<u64> },
+    P2p { rtt_ms: Option<u64> },
     WebSocket,
 }
 
 impl StreamReady {
     fn message(&self, setup_ms: u128) -> String {
         match self {
-            Self::P2p {
-                direct: true,
-                rtt_ms,
-            } => format!(
+            Self::P2p { rtt_ms } => format!(
                 "已在 {setup_ms} ms 内建立 UDP/QUIC 点对点直连{}；区块数据不再绕行 Cloudflare。",
-                rtt_ms
-                    .map(|value| format!("，当前往返延迟约 {value} ms"))
-                    .unwrap_or_default()
-            ),
-            Self::P2p {
-                direct: false,
-                rtt_ms,
-            } => format!(
-                "已在 {setup_ms} ms 内建立 UDP/QUIC 通道，但当前仍经免费 QUIC 中继{}；方桥会继续尝试切换直连。",
                 rtt_ms
                     .map(|value| format!("，当前往返延迟约 {value} ms"))
                     .unwrap_or_default()
@@ -1613,6 +1602,7 @@ async fn create_room(
             "nickname": input.nickname,
             "hostPublicKey": public_key,
             "hostP2pAddr": host_p2p_addr,
+            "protocolVersion": TRANSPORT_PROTOCOL_VERSION,
             "ttlMinutes": input.ttl_minutes,
         }),
     )
@@ -2132,10 +2122,17 @@ async fn run_host_p2p_listener(
                             return Err("UDP/QUIC 游戏流授权信息不匹配。".to_string());
                         }
 
+                        let direct = p2p::transport_status(&connection).direct;
+                        if !direct {
+                            connection.close(0_u32.into(), b"direct path required");
+                            return Err(
+                                "房主侧没有验证到端到端 UDP/QUIC 直连，已拒绝打开游戏流。"
+                                    .to_string(),
+                            );
+                        }
                         send.write_all(&[p2p::READY_BYTE])
                             .await
                             .map_err(|error| format!("确认 UDP/QUIC 游戏流失败：{error}"))?;
-                        let direct = p2p::transport_status(&connection).direct;
                         let key = keys_for_connection
                             .lock()
                             .await
@@ -2149,7 +2146,7 @@ async fn run_host_p2p_listener(
                             handshake.connection_id,
                             target_port,
                             key,
-                            resilient::Carrier::quic(connection.clone(), send, recv, direct),
+                            resilient::Carrier::quic(connection.clone(), send, recv),
                         )
                         .await
                     }
@@ -2241,6 +2238,7 @@ async fn join_room(
             "nickname": input.nickname,
             "clientPublicKey": public_key,
             "clientP2pAddr": client_p2p_addr,
+            "protocolVersion": TRANSPORT_PROTOCOL_VERSION,
         }),
     )
     .await?;
@@ -2286,6 +2284,13 @@ async fn join_room(
     let host_public_key = approval["hostPublicKey"]
         .as_str()
         .ok_or_else(|| "房主没有提供加密公钥。".to_string())?;
+    let host_protocol = approval["protocolVersion"].as_u64().unwrap_or(1);
+    if host_protocol != TRANSPORT_PROTOCOL_VERSION {
+        return Err(format!(
+            "房主使用旧版方桥协议（{host_protocol}），本机需要协议 {}。请让双方都更新到 v0.5.0 后重新创建房间。",
+            TRANSPORT_PROTOCOL_VERSION
+        ));
+    }
     let shared_key = derive_shared_key(secret_bytes, host_public_key, &code)?;
     let host_nickname = approval["hostNickname"]
         .as_str()
@@ -2561,12 +2566,9 @@ async fn run_guest_stream(
                 if status.direct {
                     initial_kind = resilient::CarrierKind::QuicDirect;
                     if let Some(sender) = ready_tx.take() {
-                        let _ = sender.send(StreamReady::P2p {
-                            direct: true,
-                            rtt_ms: status.rtt_ms,
-                        });
+                        let _ = sender.send(StreamReady::P2p { rtt_ms: status.rtt_ms });
                     }
-                    resilient::Carrier::quic(connection, send, recv, true)
+                    resilient::Carrier::quic(connection, send, recv)
                 } else {
                     connection.close(0_u32.into(), b"external quic relay disabled");
                     if strict_direct {
@@ -2708,7 +2710,6 @@ async fn run_guest_recovery(
                                     connection,
                                     send,
                                     recv,
-                                    true,
                                 )).await.is_err() {
                                     return;
                                 }
@@ -2744,7 +2745,6 @@ async fn run_guest_recovery(
                             connection,
                             send,
                             recv,
-                            true,
                         )).await.is_err() {
                             return;
                         }
@@ -3719,6 +3719,7 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
                 "type": "create_room",
                 "nickname": "房主",
                 "hostPublicKey": "host-key",
+                "protocolVersion": TRANSPORT_PROTOCOL_VERSION,
                 "ttlMinutes": 60
             }),
         )
@@ -3736,7 +3737,8 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
                 "type": "join_room",
                 "code": code,
                 "nickname": "好友",
-                "clientPublicKey": "guest-key"
+                "clientPublicKey": "guest-key",
+                "protocolVersion": TRANSPORT_PROTOCOL_VERSION
             }),
         )
         .await
@@ -3756,10 +3758,9 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
         )
         .await
         .unwrap();
-        assert_eq!(
-            next_json(&mut guest).await.unwrap()["type"],
-            "join_approved"
-        );
+        let approval = next_json(&mut guest).await.unwrap();
+        assert_eq!(approval["type"], "join_approved");
+        assert_eq!(approval["protocolVersion"], TRANSPORT_PROTOCOL_VERSION);
         assert_eq!(next_json(&mut host).await.unwrap()["type"], "guest_joined");
 
         let (mut guest_minecraft, guest_bridge) = connected_tcp_pair().await;

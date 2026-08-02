@@ -110,6 +110,7 @@ export function createRelayServer({ port = DEFAULT_PORT, host = "127.0.0.1", now
           hostNickname: String(message.nickname || "房主").slice(0, 32),
           hostPublicKey: String(message.hostPublicKey || ""),
           hostP2pAddr: typeof message.hostP2pAddr === "string" ? message.hostP2pAddr : null,
+          protocolVersion: Number(message.protocolVersion) || 1,
           expiresAt,
           joinRequests: new Set(),
           approvedRequests: new Set(),
@@ -124,6 +125,14 @@ export function createRelayServer({ port = DEFAULT_PORT, host = "127.0.0.1", now
         const room = rooms.get(code);
         if (!room || room.expiresAt <= now()) {
           sendJson(socket, { type: "join_rejected", reason: "找不到这个房间，或房间已经过期。" });
+          return;
+        }
+        const guestProtocol = Number(message.protocolVersion) || 1;
+        if (guestProtocol !== room.protocolVersion) {
+          sendJson(socket, {
+            type: "join_rejected",
+            reason: `方桥联机协议不一致（房主 ${room.protocolVersion}，好友 ${guestProtocol}）。请双方更新到同一版本后，由房主重新创建房间。`,
+          });
           return;
         }
 
@@ -164,6 +173,7 @@ export function createRelayServer({ port = DEFAULT_PORT, host = "127.0.0.1", now
             hostNickname: room.hostNickname,
             hostPublicKey: room.hostPublicKey,
             hostP2pAddr: room.hostP2pAddr,
+            protocolVersion: room.protocolVersion,
             expiresAt: room.expiresAt,
           });
           sendJson(room.hostSocket, {

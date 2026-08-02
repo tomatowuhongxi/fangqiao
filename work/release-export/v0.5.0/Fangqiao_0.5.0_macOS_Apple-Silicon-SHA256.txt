@@ -1,0 +1,3 @@
+1870a831fbd67d9129dc25899b917bf626aae7e28827ccd02cbdedf39983c953  Fangqiao_0.5.0_macos_aarch64.app.tar.gz
+927c6a0a148bf0075f7cd8d8a31542a1cd6f354745c76e361347939d7c2b5874  Fangqiao_0.5.0_macos_aarch64.app.tar.gz.sig
+1a31c09a6237524a37bfde685235ee729f2d7b76c027ee0ca9e6737d17e67b83  Fangqiao_0.5.0_macOS_Apple-Silicon.zip

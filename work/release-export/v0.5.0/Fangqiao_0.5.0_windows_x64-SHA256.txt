@@ -1,0 +1,2 @@
+9cc68509629f699ede93c16025972fefd95047ca7d92b4fd9616d0b8b7e895e4  Fangqiao_0.5.0_windows_x64-setup.exe
+be60f9d59c6e5fdfa9f5f44cac113f76444203308dcbc773dad62754cf6d8a37  Fangqiao_0.5.0_windows_x64-setup.exe.sig

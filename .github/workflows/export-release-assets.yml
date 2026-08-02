@@ -1,0 +1,67 @@
+name: 导出发布产物
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 不含 v 前缀的版本号；留空时读取 package.json
+        required: false
+        type: string
+  push:
+    branches:
+      - main
+    paths:
+      - .github/workflows/export-release-assets.yml
+
+permissions:
+  contents: write
+
+concurrency:
+  group: export-release-assets
+  cancel-in-progress: false
+
+jobs:
+  export:
+    name: 将签名产物导出到临时私有分支
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v7
+
+      - name: 确定版本
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          version="$INPUT_VERSION"
+          if [[ -z "$version" ]]; then
+            version="$(node -p 'require("./package.json").version')"
+          fi
+          echo "value=$version" >> "$GITHUB_OUTPUT"
+
+      - name: 下载 GitHub Release 签名产物
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          output="work/release-export/v${VERSION}"
+          mkdir -p "$output"
+          gh release download "v${VERSION}" \
+            --dir "$output" \
+            --pattern "Fangqiao_${VERSION}_*"
+          test -f "$output/Fangqiao_${VERSION}_macos_aarch64.app.tar.gz"
+          test -f "$output/Fangqiao_${VERSION}_macos_aarch64.app.tar.gz.sig"
+          test -f "$output/Fangqiao_${VERSION}_windows_x64-setup.exe"
+          test -f "$output/Fangqiao_${VERSION}_windows_x64-setup.exe.sig"
+
+      - name: 推送临时产物分支
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f "work/release-export/v${VERSION}"
+          git commit -m "导出方桥 v${VERSION} 签名产物"
+          git push origin "HEAD:refs/heads/codex/release-assets-v${VERSION}"

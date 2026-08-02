@@ -1,0 +1,67 @@
+name: 跨平台持续验证
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS Apple Silicon 兼容检查
+            os: macos-15
+          - name: Windows x64 兼容检查
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v7
+
+      - name: 安装 Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+
+      - name: 缓存 Rust 构建
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 检查版本与前端
+        run: |
+          npm run version:check
+          npm run build
+
+      - name: 测试本地与云端中继
+        run: |
+          npm run relay:test
+          npm run relay:cloud:test
+
+      - name: 运行 Rust 测试
+        working-directory: src-tauri
+        run: cargo test --locked

@@ -158,6 +158,18 @@ pub(crate) async fn open_stream(
     // the first race. Give the selected direct path a short validation window;
     // Iroh's sticky selector then keeps it until it is genuinely unhealthy.
     let status = wait_for_preferred_path(&connection).await;
+    if !status.direct {
+        // The N0 endpoint still helps both peers discover and punch through NAT,
+        // but Fangqiao deliberately does not open a Minecraft data stream on
+        // its relay path. The existing WebSocket tunnel remains the only
+        // non-direct carrier, which keeps the architecture and privacy model
+        // explicit for users.
+        connection.close(0_u32.into(), b"direct path required");
+        return Err(
+            "UDP/QUIC 只建立了外部中继路径，未验证到端到端直连；已停止打开游戏流。"
+                .to_string(),
+        );
+    }
     let (mut send, mut recv) = connection
         .open_bi()
         .await

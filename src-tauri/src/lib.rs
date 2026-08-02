@@ -55,7 +55,11 @@ const STREAM_SETUP_TIMEOUT: Duration = Duration::from_secs(18);
 const STREAM_PAIR_ATTEMPTS: usize = 3;
 const STREAM_RETRY_DELAYS_MS: [u64; STREAM_PAIR_ATTEMPTS - 1] = [100, 250];
 const ACTIVE_RECOVERY_BUDGET: Duration = Duration::from_secs(6);
-const DIRECT_RETRY_COOLDOWN: Duration = Duration::from_secs(45);
+// Once an active direct path fails, keep the existing WebSocket carrier stable
+// for a full minute and a half before probing direct again. Any WebSocket loss
+// resets this window, so an unstable network cannot make the session flap
+// repeatedly between paths.
+const DIRECT_RETRY_COOLDOWN: Duration = Duration::from_secs(90);
 
 #[derive(Default)]
 struct AppState {

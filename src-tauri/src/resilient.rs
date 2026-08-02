@@ -122,6 +122,19 @@ impl CarrierParts {
             connection.close(0_u32.into(), reason);
         }
     }
+
+    fn direct_path_is_still_selected(&self) -> bool {
+        if self.kind != CarrierKind::QuicDirect {
+            return true;
+        }
+        self.connection.as_ref().is_some_and(|connection| {
+            connection
+                .paths()
+                .iter()
+                .find(|path| path.is_selected())
+                .is_some_and(|path| path.is_ip())
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -417,6 +430,7 @@ pub(crate) async fn bridge(
         }
 
         let active = carrier.as_mut().expect("carrier checked above");
+        let direct_path_is_still_selected = active.direct_path_is_still_selected();
         let writer = &mut active.writer;
         let reader = &mut active.reader;
         let mut lost_reason = None;
@@ -465,7 +479,12 @@ pub(crate) async fn bridge(
                 }
             }
             _ = heartbeat.tick() => {
-                if last_receive.elapsed() >= CARRIER_STALL_TIMEOUT {
+                if !direct_path_is_still_selected {
+                    lost_reason = Some(
+                        "UDP/QUIC 直连已退化为外部中继路径；方桥拒绝继续发送游戏数据。"
+                            .to_string(),
+                    );
+                } else if last_receive.elapsed() >= CARRIER_STALL_TIMEOUT {
                     lost_reason = Some("连续 4 秒没有收到通道心跳或游戏数据，判定当前路径为黑洞。".to_string());
                 } else if let Err(error) = send_packet(
                     writer,
@@ -533,5 +552,20 @@ mod tests {
         acknowledge(&mut pending, 9, &mut bytes);
         assert!(pending.is_empty());
         assert_eq!(bytes, 0);
+    }
+
+    #[test]
+    fn recovery_budget_finishes_before_minecraft_keepalive_timeout() {
+        assert!(HEARTBEAT_INTERVAL < CARRIER_STALL_TIMEOUT);
+        assert!(CARRIER_STALL_TIMEOUT + REPLACEMENT_TIMEOUT < Duration::from_secs(30));
+    }
+
+    #[test]
+    fn malformed_session_packets_are_rejected() {
+        assert!(decode_packet(&[]).is_err());
+        assert!(decode_packet(&[0_u8; 20]).is_err());
+        let mut unsupported = encode_packet(&SessionPacket::Ack { ack: 1 });
+        unsupported[2] = FRAME_VERSION + 1;
+        assert!(decode_packet(&unsupported).is_err());
     }
 }
